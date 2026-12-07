@@ -706,7 +706,7 @@ export function apply(ctx, rawConfig) {
         requestId: `max-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: `${text}\n\n[в MAX бот сам приложит к ответу картинки, которые ты покажешь через read_image; отправлять файлы по API не нужно]` }],
+        content: [{ type: 'text', text: `${text}\n\n[доставка в MAX: бот сам приложит твои картинки и файлы из present; НЕ вызывай connctl/send_media сам — это тратит ход и падает]` }],
       }, admission.signal)
     } finally {
       admission.done()
@@ -1021,12 +1021,26 @@ export function apply(ctx, rawConfig) {
           }
         }
         if (!replaced && head) await send(chatId, head, {})
-        for (const file of lastPack.get(sessionId) ?? []) {
+        const packed = lastPack.get(sessionId) ?? []
+        const images = packed.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
+        const others = packed.filter((file) => !images.includes(file))
+        // Картинки — одним сообщением: MAX принимает список вложений сразу.
+        if (images.length) {
           try {
-            const kind = /\.(png|jpe?g|webp|gif|bmp)$/i.test(file) ? 'image' : 'file'
-            await call('send_media', { chat_id: String(chatId), path: file, type: kind })
+            await call('send_media', {
+              chat_id: String(chatId),
+              paths: JSON.stringify(images.slice(0, 10)),
+              type: 'image',
+            })
           } catch (error) {
-            warn('картинка: не отправил', `${file}: ${String(error)}`)
+            warn('картинки: не отправил', `${images.length} шт: ${String(error)}`)
+          }
+        }
+        for (const file of others.slice(0, 5)) {
+          try {
+            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify([file]), type: 'file' })
+          } catch (error) {
+            warn('файл: не отправил', `${file}: ${String(error)}`)
           }
         }
         lastPack.delete(sessionId)
