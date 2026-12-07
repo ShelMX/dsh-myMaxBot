@@ -136,6 +136,72 @@ export function settingsOf(raw) {
   }
 }
 
+/** Файлы, объявленные в событиях хода: `present` и картинки в сообщениях. */
+export function filesFromRecords(records, afterSeq) {
+  const files = []
+  const seen = new Set()
+  const add = (file) => {
+    if (!file || seen.has(file)) return
+    seen.add(file)
+    files.push(file)
+  }
+  for (const record of records ?? []) {
+    if (typeof record?.seq === 'number' && record.seq <= afterSeq) continue
+    const data = record?.data ?? {}
+    if (record?.type === 'tool/call' && /present/i.test(String(data.name ?? ''))) {
+      try {
+        const args = JSON.parse(String(data.arguments ?? '{}'))
+        for (const item of args.files ?? []) add(String(item?.path ?? ''))
+      } catch {
+        // аргументы не JSON — пропускаем
+      }
+    }
+    for (const part of data?.message?.content ?? []) {
+      if (part?.type !== 'image') continue
+      const id = String(part?.attachment?.attachmentId ?? '')
+      const sha = id.replace(/^sha256:/, '')
+      if (!/^[0-9a-f]{64}$/.test(sha)) continue
+      add(path.join(os.homedir(), '.dsh', 'attachments', 'v1', 'objects', sha.slice(0, 2), sha))
+    }
+  }
+  return files
+}
+
+/**
+ * Что агент отправил сам, мимо плагина: текст (`max_send_message`) и файлы
+ * (`max_send_media`). Нужно, чтобы бот не дублировал доставку и не присылал
+ * второй раз то же вложение.
+ */
+export function agentSendsFromRecords(records, afterSeq) {
+  const media = new Set()
+  let text = false
+  for (const record of records ?? []) {
+    if (typeof record?.seq === 'number' && record.seq <= afterSeq) continue
+    if (record?.type !== 'tool/call') continue
+    const name = String(record?.data?.name ?? '')
+    if (!/max_send_(message|media)/i.test(name)) continue
+    let args = {}
+    try {
+      args = JSON.parse(String(record?.data?.arguments ?? '{}'))
+    } catch {
+      args = {}
+    }
+    if (/max_send_message/i.test(name)) text = true
+    if (/max_send_media/i.test(name)) {
+      let paths = args.paths ?? []
+      if (typeof paths === 'string') {
+        try {
+          paths = JSON.parse(paths)
+        } catch {
+          paths = [paths]
+        }
+      }
+      for (const file of Array.isArray(paths) ? paths : []) media.add(String(file).split('/').pop())
+    }
+  }
+  return { text, media }
+}
+
 /** Операции, у которых есть MCP-двойник: имя операции → имя инструмента `conn-mcp`. */
 const MCP_TOOLS = {
   send_message: 'max.send_message',
@@ -312,7 +378,8 @@ export function lastAssistantText(records) {
 export function apply(ctx, rawConfig) {
   // Живой статус: последняя активность агента из потока событий сессии.
   const active = new Map() // sessionId → строка активности
-  const lastPack = new Map() // sessionId → картинки последнего хода
+  const lastPack = new Map() // sessionId → файлы последнего хода
+  const lastPackSeq = new Map() // sessionId → seq, с которого начинается ход
   const describe = (event) => {
     const type = String(event?.type ?? '')
     const data = event?.data ?? {}
@@ -876,59 +943,49 @@ export function apply(ctx, rawConfig) {
 
     const answer = await readAnswer(sessionId, before?.cursor ?? 0, cursor)
     if (answer) {
-      lastPack.set(sessionId, await imagesOfTurn(sessionId, before?.cursor ?? 0, cursor))
+      lastPackSeq.set(sessionId, before?.cursor ?? 0)
       return answer
     }
     // Ход закрылся без текста: либо агент работал только инструментами, либо его снесло.
     return 'Ход закончился без текстового ответа. Возможно, агент упал или его прервали — посмотрите тред в интерфейсе.'
-
-  /** Картинки, которые агент показал в этом ходу (tool/result с attachment'ом). */
-  async function imagesOfTurn(sessionId, afterSeq, throughSeq) {
-    const page = callSignal(20000)
-    try {
-      const events = await ctx.sessionController.events({
-        address: { kind: 'session', sessionId },
-        throughSeq,
-        maxMessages: 200,
-      }, page.signal)
-      const files = []
-      const seen = new Set()
-      const add = (file) => {
-        if (!file || !fs.existsSync(file) || seen.has(file)) return
-        seen.add(file)
-        files.push(file)
-      }
-      for (const record of events?.records ?? []) {
-        if (typeof record.seq === 'number' && record.seq <= afterSeq) continue
-        // Файлы, которые агент объявил через present/deliverables — это и есть «приложил».
-        const data = record?.data ?? {}
-        if (record?.type === 'tool/call' && /present/i.test(String(data.name ?? ''))) {
-          try {
-            const args = JSON.parse(String(data.arguments ?? '{}'))
-            for (const item of args.files ?? []) add(String(item?.path ?? ''))
-          } catch {
-            /* аргументы не JSON — пропускаем */
-          }
-        }
-        const parts = data?.message?.content ?? []
-        for (const part of parts) {
-          if (part?.type !== 'image') continue
-          const id = String(part?.attachment?.attachmentId ?? '')
-          const sha = id.replace(/^sha256:/, '')
-          if (!/^[0-9a-f]{64}$/.test(sha) || seen.has(sha)) continue
-          seen.add(sha)
-          const file = path.join(os.homedir(), '.dsh', 'attachments', 'v1', 'objects', sha.slice(0, 2), sha)
-          add(file)
-        }
-      }
-      return files
-    } catch (error) {
-      warn('картинки хода: не собрал', String(error))
-      return []
-    } finally {
-      page.done()
-    }
   }
+
+  /**
+   * Собирает доставку хода целиком: ждёт, пока события перестанут расти
+   * (auto-continue и поздний `present`), затем отдаёт файлы и то, что агент
+   * отправил сам. Раньше окно закрывалось на первом `turn/end` — из-за этого
+   * картинка из следующего хода терялась.
+   */
+  async function collectDeliverables(sessionId, afterSeq) {
+    const started = Date.now()
+    let through = 0
+    let lastChange = Date.now()
+    let records = []
+    while (Date.now() - started < 25_000) {
+      const page = callSignal(20_000)
+      try {
+        const events = await ctx.sessionController.events({
+          address: { kind: 'session', sessionId },
+          maxMessages: 400,
+        }, page.signal)
+        records = events?.records ?? []
+        const maxSeq = records.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
+        if (maxSeq !== through) {
+          through = maxSeq
+          lastChange = Date.now()
+        } else if (Date.now() - lastChange > 1_200) {
+          break
+        }
+      } catch (error) {
+        warn('доставка хода: события не прочитал', String(error).slice(0, 120))
+        break
+      } finally {
+        page.done()
+      }
+      await new Promise(resolve => setTimeout(resolve, 400))
+    }
+    const files = filesFromRecords(records, afterSeq).filter((file) => fs.existsSync(file))
+    return { files, ...agentSendsFromRecords(records, afterSeq) }
   }
 
   /** Готовые сообщения хода: `wait` без ожидания, а если ход уже закрыт — страница истории. */
@@ -1269,37 +1326,53 @@ export function apply(ctx, rawConfig) {
         lastPack.delete(sessionId)
         return
       }
+      // Доставка считается после оседания событий: `present` часто приходит в следующем
+      // ходу (auto-continue), и раньше картинка из него не попадала в окно ответа.
+      const delivered = await collectDeliverables(sessionId, lastPackSeq.get(sessionId) ?? 0)
+      lastPackSeq.delete(sessionId)
+      // Агент мог отправить текст сам, мимо плагина — тогда свой не дублируем.
       const chunks = chunkText(answer, cfg.maxChunk)
       const [head, ...rest] = chunks
       let replaced = false
-      if (ackMid && head) {
-        try {
-          await call('edit_message', { message_id: ackMid, text: monospacePaths(head), format: 'markdown', attachments: '[]' })
-          item.answerMid = ackMid
-          replaced = true
-        } catch (error) {
-          warn('квитанция: не заменил ответом', String(error))
+      if (delivered.text) {
+        if (ackMid) {
+          await call('edit_message', { message_id: ackMid, text: '✅ ответ доставлен агентом', format: 'markdown', attachments: '[]' }).catch(() => {})
         }
+      } else {
+        if (ackMid && head) {
+          try {
+            await call('edit_message', { message_id: ackMid, text: monospacePaths(head), format: 'markdown', attachments: '[]' })
+            item.answerMid = ackMid
+            replaced = true
+          } catch (error) {
+            warn('квитанция: не заменил ответом', String(error))
+          }
+        }
+        if (!replaced && head) await send(chatId, head, {})
       }
-      if (!replaced && head) await send(chatId, head, {})
-      const packed = lastPack.get(sessionId) ?? []
-      if (packed.length) {
-        try {
-          await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(packed.slice(0, 10)), type: 'auto' })
-        } catch (error) {
-          const images = packed.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
-          warn('вложения: пачка не ушла', String(error))
-          if (images.length) {
-            try {
-              await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(images.slice(0, 10)), type: 'image' })
-            } catch (second) {
-              warn('картинки: не отправил', String(second))
+      // Файлы, которые агент отправил сам, повторно не шлём: сравниваем по имени файла.
+      const files = delivered.files.filter((file) => !delivered.media.has(String(file).split('/').pop()))
+      if (files.length) {
+        const packs = [files.slice(0, 10)]
+        for (let index = 10; index < files.length; index += 10) packs.push(files.slice(index, index + 10))
+        for (const pack of packs) {
+          try {
+            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(pack), type: 'auto' })
+          } catch (error) {
+            const images = pack.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
+            warn('вложения: пачка не ушла', String(error))
+            if (images.length) {
+              try {
+                await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(images), type: 'image' })
+              } catch (second) {
+                warn('картинки: не отправил', String(second))
+              }
             }
           }
         }
       }
       lastPack.delete(sessionId)
-      for (const part of rest) {
+      for (const part of delivered.text ? [] : rest) {
         await call('send_message', { chat_id: String(chatId), text: monospacePaths(part), format: 'markdown' })
       }
     } catch (error) {

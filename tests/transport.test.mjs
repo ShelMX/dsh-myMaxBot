@@ -23,3 +23,28 @@ test('транспорт знает MCP-двойников операций', as
     assert.ok(source.includes(tool), `нет инструмента ${tool}`)
   }
 })
+
+test('файлы собираются из present и из картинок хода', async () => {
+  const { filesFromRecords } = await import('../index.js')
+  const records = [
+    { seq: 1, type: 'tool/call', data: { name: 'present', arguments: JSON.stringify({ files: [{ path: '/tmp/a.png' }] }) } },
+    { seq: 2, type: 'message', data: { message: { content: [{ type: 'image', attachment: { attachmentId: 'sha256:' + 'a'.repeat(64) } }] } } },
+    { seq: 9, type: 'tool/call', data: { name: 'present', arguments: JSON.stringify({ files: [{ path: '/tmp/late.png' }] }) } },
+  ]
+  const files = filesFromRecords(records, 0)
+  assert.equal(files.length, 3)
+  assert.ok(files.some((f) => f.endsWith('/tmp/a.png')))
+  assert.ok(files.some((f) => f.endsWith('/tmp/late.png')))
+  assert.equal(filesFromRecords(records, 5).length, 1, 'поздний present входит, ранние — нет')
+})
+
+test('что агент отправил сам — видно и не дублируется', async () => {
+  const { agentSendsFromRecords } = await import('../index.js')
+  const records = [
+    { seq: 2, type: 'tool/call', data: { name: 'mcp__connectors__max_send_message', arguments: JSON.stringify({ text: 'привет' }) } },
+    { seq: 3, type: 'tool/call', data: { name: 'mcp__connectors__max_send_media', arguments: JSON.stringify({ paths: '["/tmp/x/diagram.png"]' }) } },
+  ]
+  const sent = agentSendsFromRecords(records, 0)
+  assert.equal(sent.text, true)
+  assert.ok(sent.media.has('diagram.png'))
+})
