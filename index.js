@@ -21,6 +21,8 @@
  */
 
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { spawn } from 'node:child_process'
+import readline from 'node:readline'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
@@ -38,7 +40,7 @@ const DEFAULTS = {
   sessionId: '',
   allowed: '6049403',
   pollTimeout: 20,
-  replyTimeoutMs: 240000,
+  replyTimeoutMs: 900000,
   maxChunk: 3500,
 }
 
@@ -300,6 +302,59 @@ export function apply(ctx, rawConfig) {
     if (type === 'user/message') return '✉️ читаю сообщение'
     return ''
   }
+  // Журнал сессии — самый надёжный источник активности: `session/event` до плагина
+  // не доходит (проверено: в логе нет ни одной строки «события сессии пошли»).
+  const describeRecord = (record) => {
+    const type = String(record?.type ?? '')
+    const data = record?.data ?? {}
+    const failed = data.ok === false || Boolean(data.error) || Boolean(data.isError)
+    if (type === 'tool/call') return `🔧 ${data.name ?? 'инструмент'}`
+    if (type === 'tool/result') return `${failed ? '⚠️' : '✅'} ${data.name ?? 'готово'}`
+    if (type === 'assistant/attempt') return '🧠 думаю'
+    if (type === 'assistant/message') return '✍️ пишу ответ'
+    if (type === 'turn/start') return '▶️ начал'
+    if (type === 'turn/end') return '🏁 готово'
+    if (type.startsWith('compaction')) return '🗜 сжимаю контекст'
+    if (type === 'user/message') return '✉️ читаю сообщение'
+    return ''
+  }
+
+  const sessionFile = (sessionId) => {
+    const root = path.join(os.homedir(), '.dsh', 'sessions')
+    try {
+      for (const workspace of fs.readdirSync(root)) {
+        const candidate = path.join(root, workspace, sessionId, 'session.v4.jsonl.zstd')
+        if (fs.existsSync(candidate)) return candidate
+      }
+    } catch {
+      /* каталога ещё нет */
+    }
+    return ''
+  }
+
+  /** Читает журнал сессии потоком и отдаёт последнюю активность. Возвращает stop(). */
+  const followActivity = (sessionId, onLine, since = 0) => {
+    const file = sessionFile(sessionId)
+    if (!file) return () => {}
+    const child = spawn('zstd', ['-dc', file], { stdio: ['ignore', 'pipe', 'ignore'] })
+    const lines = readline.createInterface({ input: child.stdout })
+    lines.on('line', (line) => {
+      try {
+        const record = JSON.parse(line)
+        if (since && typeof record.time === 'number' && record.time < since) return
+        const text = describeRecord(record)
+        if (text) onLine(text)
+      } catch {
+        /* неполная строка на хвосте — норм */
+      }
+    })
+    child.on('error', (error) => warn('журнал: не открыл поток', String(error)))
+    return () => {
+      try { lines.close() } catch {}
+      try { child.kill('SIGKILL') } catch {}
+    }
+  }
+
   ctx.on('session/event', (session, event) => {
     const id = session?.id ?? session?.sessionId
     if (!id) return
@@ -824,13 +879,13 @@ export function apply(ctx, rawConfig) {
     const startedAt = Date.now()
     let stage = 'разбираю сообщение'
     let liveSession = ''
+    let live = ''
     const elapsed = () => {
       const total = Math.floor((Date.now() - startedAt) / 1000)
       return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
     }
     const statusText = () => {
-      const live = liveSession ? active.get(liveSession) : ''
-      const line = stage === 'агент думает' ? (live || '🧠 думаю') : stage
+      const line = stage === 'агент думает' ? (live || active.get(liveSession) || '🧠 думаю') : stage
       return `⏳ ${line} · ${elapsed()}`
     }
     const ackMid = await sendOnce(chatId, statusText(), replyTo ? { reply_to: replyTo } : {})
@@ -842,6 +897,7 @@ export function apply(ctx, rawConfig) {
             .catch(() => {})
         }, 1000)
       : null
+    let stopFollow = () => {}
     // MAX гасит «печатает…» через ~10 с — держим индикатор, пока агент думает.
     const stopStatus = () => { if (keepStatus) clearInterval(keepStatus) }
     const keepTyping = setInterval(() => { typing(chatId).catch(() => {}) }, 8000)
@@ -864,6 +920,7 @@ export function apply(ctx, rawConfig) {
       }
       stage = 'агент думает'
       liveSession = sessionId
+      stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
       try {
         const answer = await answerInSession(sessionId, command.text)
         stopStatus()
@@ -898,6 +955,7 @@ export function apply(ctx, rawConfig) {
     } finally {
       clearInterval(keepTyping)
       if (keepStatus) clearInterval(keepStatus)
+      stopFollow()
       if (liveSession) active.delete(liveSession)
     }
   }
