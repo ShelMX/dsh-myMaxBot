@@ -137,6 +137,11 @@ export function settingsOf(raw) {
 }
 
 /** Файлы, объявленные в событиях хода: `present` и картинки в сообщениях. */
+export function pendingMedia(files, sent, agentMedia) {
+  const name = (file) => String(file).split('/').pop()
+  return (files ?? []).filter((file) => file && !sent?.has(file) && !agentMedia?.has(name(file)))
+}
+
 export function filesFromRecords(records, afterSeq) {
   const files = []
   const seen = new Set()
@@ -956,6 +961,61 @@ export function apply(ctx, rawConfig) {
    * отправил сам. Раньше окно закрывалось на первом `turn/end` — из-за этого
    * картинка из следующего хода терялась.
    */
+  /**
+   * Живая доставка: файл уходит в чат сразу, как только агент его объявил.
+   * Раньше вложения ждали конца хода — `present` в следующем ходу терялся,
+   * а человек смотрел в пустоту. Здесь бот смотрит события каждые 1.2 с.
+   */
+  function startDeliverer(chatId, sessionId, afterSeq) {
+    const sent = new Set()
+    const agentMedia = new Set()
+    let since = afterSeq
+    let stopped = false
+    let busy = false
+    const flush = async () => {
+      if (busy || stopped) return
+      busy = true
+      try {
+        const page = callSignal(15_000)
+        let records = []
+        try {
+          const events = await ctx.sessionController.events({
+            address: { kind: 'session', sessionId },
+            maxMessages: 400,
+          }, page.signal)
+          records = events?.records ?? []
+        } finally {
+          page.done()
+        }
+        for (const name of agentSendsFromRecords(records, since).media) agentMedia.add(name)
+        const maxSeq = records.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
+        const fresh = filesFromRecords(records, since).filter((file) => fs.existsSync(file))
+        if (maxSeq > since) since = maxSeq
+        const pack = pendingMedia(fresh, sent, agentMedia)
+        if (!pack.length) return
+        for (const file of pack) sent.add(file)
+        for (let index = 0; index < pack.length; index += 10) {
+          const chunk = pack.slice(index, index + 10)
+          try {
+            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(chunk), type: 'auto' })
+            log('доставка: файл ушёл сразу', chunk.length)
+          } catch (error) {
+            const images = chunk.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
+            warn('доставка: пачка не ушла', String(error))
+            if (images.length) {
+              await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(images), type: 'image' })
+                .catch((second) => warn('доставка: картинки не ушли', String(second)))
+            }
+          }
+        }
+      } finally {
+        busy = false
+      }
+    }
+    const timer = setInterval(() => { flush().catch(() => {}) }, 1200)
+    return { stop: () => { stopped = true; clearInterval(timer) }, sent, agentMedia }
+  }
+
   async function collectDeliverables(sessionId, afterSeq) {
     const started = Date.now()
     let through = 0
@@ -1313,7 +1373,14 @@ export function apply(ctx, rawConfig) {
       stage = 'агент думает'
       liveSession = sessionId
       stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
-      const answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
+      const startedSeq = lastPackSeq.get(sessionId) ?? 0
+      const deliverer = startDeliverer(chatId, sessionId, startedSeq)
+      let answer
+      try {
+        answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
+      } finally {
+        deliverer.stop()
+      }
       const queueNow = chatQueues.get(String(chatId))
       const stoppedForForce = queueNow?.forceTarget && queueNow.forceTarget !== item.id
       stopStatus()
@@ -1328,8 +1395,10 @@ export function apply(ctx, rawConfig) {
       }
       // Доставка считается после оседания событий: `present` часто приходит в следующем
       // ходу (auto-continue), и раньше картинка из него не попадала в окно ответа.
-      const delivered = await collectDeliverables(sessionId, lastPackSeq.get(sessionId) ?? 0)
+      const delivered = await collectDeliverables(sessionId, startedSeq)
       lastPackSeq.delete(sessionId)
+      for (const name of delivered.media) deliverer.agentMedia.add(name)
+      for (const file of delivered.files) if (deliverer.sent.has(file)) deliverer.sent.add(file)
       // Агент мог отправить текст сам, мимо плагина — тогда свой не дублируем.
       const chunks = chunkText(answer, cfg.maxChunk)
       const [head, ...rest] = chunks
@@ -1351,7 +1420,7 @@ export function apply(ctx, rawConfig) {
         if (!replaced && head) await send(chatId, head, {})
       }
       // Файлы, которые агент отправил сам, повторно не шлём: сравниваем по имени файла.
-      const files = delivered.files.filter((file) => !delivered.media.has(String(file).split('/').pop()))
+      const files = pendingMedia(delivered.files, deliverer.sent, deliverer.agentMedia)
       if (files.length) {
         const packs = [files.slice(0, 10)]
         for (let index = 10; index < files.length; index += 10) packs.push(files.slice(index, index + 10))

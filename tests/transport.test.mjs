@@ -48,3 +48,11 @@ test('что агент отправил сам — видно и не дубл�
   assert.equal(sent.text, true)
   assert.ok(sent.media.has('diagram.png'))
 })
+
+test('живая доставка не повторяет уже отправленное и не спорит с агентом', async () => {
+  const { pendingMedia } = await import('../index.js')
+  const sent = new Set(['/tmp/a.png'])
+  const agent = new Set(['b.png'])
+  const files = ['/tmp/a.png', '/tmp/x/b.png', '/tmp/c.png']
+  assert.deepEqual(pendingMedia(files, sent, agent), ['/tmp/c.png'])
+})
