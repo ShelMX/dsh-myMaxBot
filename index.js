@@ -722,7 +722,7 @@ export function apply(ctx, rawConfig) {
         requestId: `max-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: `${text}\n\n[ответ уйдёт в MAX; вложения из present бот приложит сам]` }],
+        content: [{ type: 'text', text: `${text}\n\n[ответ уйдёт в MAX; вложения из present бот приложит сам; не пиши, что сам что-то отправил в мессенджер — доставкой занимается плагин]` }],
       }, admission.signal)
     } finally {
       admission.done()

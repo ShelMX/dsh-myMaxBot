@@ -23,6 +23,10 @@ jobs:
             echo "::error::нет тега v$version — создайте тег и запушьте его вместе с версией"
             exit 1
           fi
+      - name: README знает текущую версию
+        run: |
+          version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          grep -q "Версия: $version" README.md || { echo "::error::README не упоминает Версия: $version"; exit 1; }
       - name: Версия есть в CHANGELOG
         run: |
           version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
