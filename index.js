@@ -26,6 +26,8 @@ import readline from 'node:readline'
 import os from 'node:os'
 import path from 'node:path'
 import fs from 'node:fs'
+import zlib from 'node:zlib'
+import crypto from 'node:crypto'
 
 export const name = 'max-bot'
 export const inject = ['sessionController', 'tools', 'systemPrompt']
@@ -137,6 +139,45 @@ export function settingsOf(raw) {
 }
 
 /** Файлы, объявленные в событиях хода: `present` и картинки в сообщениях. */
+const IMAGE_EXT = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/webp': '.webp', 'image/gif': '.gif' }
+
+/** Тип файла по первым байтам: вложения из `~/.dsh/attachments` приходят без расширения. */
+export function sniffType(file) {
+  try {
+    const head = fs.readFileSync(file, { encoding: null, flag: 'r' }).subarray(0, 12)
+    if (head[0] === 0x89 && head[1] === 0x50) return { ext: '.png', image: true }
+    if (head[0] === 0xff && head[1] === 0xd8) return { ext: '.jpg', image: true }
+    if (head[0] === 0x47 && head[1] === 0x49) return { ext: '.gif', image: true }
+    if (head.subarray(0, 4).toString() === 'RIFF' && head.subarray(8, 12).toString() === 'WEBP') return { ext: '.webp', image: true }
+    if (head.subarray(0, 4).toString() === '%PDF') return { ext: '.pdf', image: false }
+  } catch { /* нет доступа — считаем файлом как есть */ }
+  return { ext: '', image: false }
+}
+
+/** Отпечаток содержимого: одна и та же картинка приходит и как путь, и как attachment-объект. */
+export function contentKey(file) {
+  try {
+    return crypto.createHash('sha256').update(fs.readFileSync(file)).digest('hex')
+  } catch {
+    return ''
+  }
+}
+
+/** Готовит файл к отправке: без расширения — копия с правильным (MAX не угадывает тип). */
+export function prepareForSend(file, outDir) {
+  const { ext, image } = sniffType(file)
+  const hasExt = /\.[a-z0-9]{2,5}$/i.test(file)
+  if (ext && !hasExt) {
+    try {
+      fs.mkdirSync(outDir, { recursive: true })
+      const target = path.join(outDir, `${path.basename(file).slice(0, 24)}${ext}`)
+      fs.copyFileSync(file, target)
+      return { file: target, image }
+    } catch { /* остаётся как есть */ }
+  }
+  return { file, image: image || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file) }
+}
+
 export function pendingMedia(files, sent, agentMedia) {
   const name = (file) => String(file).split('/').pop()
   return (files ?? []).filter((file) => file && !sent?.has(file) && !agentMedia?.has(name(file)))
@@ -543,7 +584,7 @@ export function apply(ctx, rawConfig) {
     const tool = MCP_TOOLS[op]
     // Отправку в чат MCP-клиенту не показываем (CONN_MCP_HIDE на сервере): доставкой
     // занимается бот, а агенту этот инструмент только мешает — он зовёт его вместо ответа.
-    const hidden = Array.isArray(cfg.mcpHidden) ? cfg.mcpHidden : ['send_message', 'send_media']
+    const hidden = Array.isArray(cfg.mcpHidden) ? cfg.mcpHidden : ['send_message', 'send_media', 'get_updates']
     if (tool && !hidden.includes(op) && await mcpReady()) {
       try {
         const args = { connection: cfg.connection }
@@ -964,6 +1005,37 @@ export function apply(ctx, rawConfig) {
    * отправил сам. Раньше окно закрывалось на первом `turn/end` — из-за этого
    * картинка из следующего хода терялась.
    */
+  const sessionFiles = new Map()
+  /**
+   * Страница событий после seq — прямо из лога сессии, без API наблюдения.
+   * `sessionController.events()` без курсора отдавал пусто, а `wait()` на простаивающем
+   * треде не даёт записей; диск даёт точную ленту и не зависит от живости наблюдения.
+   */
+  async function pageEvents(sessionId, afterSeq) {
+    let file = sessionFiles.get(sessionId)
+    if (!file || !fs.existsSync(file)) {
+      const root = path.join(os.homedir(), '.dsh', 'sessions')
+      file = ''
+      for (const project of fs.readdirSync(root)) {
+        const candidate = path.join(root, project, sessionId, 'session.v4.jsonl.zstd')
+        if (fs.existsSync(candidate)) { file = candidate; break }
+      }
+      if (!file) return []
+      sessionFiles.set(sessionId, file)
+    }
+    let rows = []
+    try {
+      const text = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8')
+      rows = text.split('\n').filter(Boolean).map((line) => {
+        try { return JSON.parse(line) } catch { return null }
+      }).filter(Boolean)
+    } catch (error) {
+      warn('лента сессии: не прочитал', String(error).slice(0, 120))
+      return []
+    }
+    return rows.filter((row) => typeof row?.seq !== 'number' || row.seq > afterSeq)
+  }
+
   /**
    * Живая доставка: файл уходит в чат сразу, как только агент его объявил.
    * Раньше вложения ждали конца хода — `present` в следующем ходу терялся,
@@ -971,6 +1043,7 @@ export function apply(ctx, rawConfig) {
    */
   function startDeliverer(chatId, sessionId, afterSeq) {
     const sent = new Set()
+    const sentHashes = new Set()
     const agentMedia = new Set()
     let since = afterSeq
     let stopped = false
@@ -979,29 +1052,28 @@ export function apply(ctx, rawConfig) {
       if (busy || stopped) return
       busy = true
       try {
-        const page = callSignal(15_000)
-        let records = []
-        try {
-          const events = await ctx.sessionController.events({
-            address: { kind: 'session', sessionId },
-            maxMessages: 400,
-          }, page.signal)
-          records = events?.records ?? []
-        } finally {
-          page.done()
-        }
+        const records = await pageEvents(sessionId, since)
         for (const name of agentSendsFromRecords(records, since).media) agentMedia.add(name)
         const maxSeq = records.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
         const fresh = filesFromRecords(records, since).filter((file) => fs.existsSync(file))
         if (maxSeq > since) since = maxSeq
-        const pack = pendingMedia(fresh, sent, agentMedia)
+        const candidate = pendingMedia(fresh, sent, agentMedia)
+        const pack = []
+        for (const file of candidate) {
+          const key = contentKey(file)
+          if (key && sentHashes.has(key)) { sent.add(file); continue }
+          if (key) sentHashes.add(key)
+          sent.add(file)
+          pack.push(file)
+        }
+        dbg(`scan fresh=${fresh.length} pack=${pack.length} agent=${[...agentMedia].join(',')}`)
         if (!pack.length) return
-        for (const file of pack) sent.add(file)
         for (let index = 0; index < pack.length; index += 10) {
           const chunk = pack.slice(index, index + 10)
           try {
-            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(chunk), type: 'auto' })
-            log('доставка: файл ушёл сразу', chunk.length)
+            const ready = chunk.map((file) => prepareForSend(file, path.join(cfg.stateDir, 'outbox')).file)
+            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(ready), type: 'auto' })
+            log('доставка: файл ушёл сразу', ready.length)
           } catch (error) {
             const images = chunk.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
             warn('доставка: пачка не ушла', String(error))
@@ -1015,7 +1087,18 @@ export function apply(ctx, rawConfig) {
         busy = false
       }
     }
-    const timer = setInterval(() => { flush().catch(() => {}) }, 1200)
+    const dbg = (what) => {
+      try {
+        fs.appendFileSync(path.join(cfg.stateDir, 'deliver.log'),
+          `${new Date().toISOString()} ${what}\n`)
+      } catch { /* не критично */ }
+    }
+    const timer = setInterval(() => {
+      flush()
+        .then(() => dbg(`tick since=${since} sent=${sent.size} agent=${agentMedia.size}`))
+        .catch((error) => dbg(`tick fail ${String(error).slice(0, 160)}`))
+    }, 1200)
+    dbg(`start chat=${chatId} session=${sessionId} since=${afterSeq}`)
     return { stop: () => { stopped = true; clearInterval(timer) }, sent, agentMedia }
   }
 
@@ -1024,28 +1107,23 @@ export function apply(ctx, rawConfig) {
     let through = 0
     let lastChange = Date.now()
     let records = []
+    let after = afterSeq
     while (Date.now() - started < 25_000) {
-      const page = callSignal(20_000)
+      let pageRecords = []
       try {
-        const events = await ctx.sessionController.events({
-          address: { kind: 'session', sessionId },
-          maxMessages: 400,
-        }, page.signal)
-        records = events?.records ?? []
-        const maxSeq = records.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
-        if (maxSeq !== through) {
-          through = maxSeq
-          lastChange = Date.now()
-        } else if (Date.now() - lastChange > 1_200) {
-          break
-        }
+        pageRecords = await pageEvents(sessionId, after)
       } catch (error) {
         warn('доставка хода: события не прочитал', String(error).slice(0, 120))
         break
-      } finally {
-        page.done()
       }
-      await new Promise(resolve => setTimeout(resolve, 400))
+      if (pageRecords.length) records = records.concat(pageRecords)
+      const maxSeq = pageRecords.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), after)
+      if (maxSeq > after) {
+        after = maxSeq
+        lastChange = Date.now()
+      } else if (Date.now() - lastChange > 1_200) {
+        break
+      }
     }
     const files = filesFromRecords(records, afterSeq).filter((file) => fs.existsSync(file))
     return { files, ...agentSendsFromRecords(records, afterSeq) }
@@ -1376,7 +1454,14 @@ export function apply(ctx, rawConfig) {
       stage = 'агент думает'
       liveSession = sessionId
       stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
-      const startedSeq = lastPackSeq.get(sessionId) ?? 0
+      // Базовая точка — конец лога на момент старта: иначе после перезапуска бот
+      // принял бы всю историю `present` за новый ход и завалил чат старыми файлами.
+      let startedSeq = lastPackSeq.get(sessionId)
+      if (startedSeq === undefined) {
+        const baseline = await pageEvents(sessionId, 0)
+        startedSeq = baseline.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
+        lastPackSeq.set(sessionId, startedSeq)
+      }
       const deliverer = startDeliverer(chatId, sessionId, startedSeq)
       let answer
       try {
@@ -1424,12 +1509,21 @@ export function apply(ctx, rawConfig) {
       }
       // Файлы, которые агент отправил сам, повторно не шлём: сравниваем по имени файла.
       const files = pendingMedia(delivered.files, deliverer.sent, deliverer.agentMedia)
+        .filter((file) => {
+          const key = contentKey(file)
+          return !key || !deliverer.sentHashes.has(key)
+        })
+      for (const file of files) {
+        const key = contentKey(file)
+        if (key) deliverer.sentHashes.add(key)
+      }
       if (files.length) {
         const packs = [files.slice(0, 10)]
         for (let index = 10; index < files.length; index += 10) packs.push(files.slice(index, index + 10))
         for (const pack of packs) {
+          const ready = pack.map((file) => prepareForSend(file, path.join(cfg.stateDir, 'outbox')).file)
           try {
-            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(pack), type: 'auto' })
+            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(ready), type: 'auto' })
           } catch (error) {
             const images = pack.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
             warn('вложения: пачка не ушла', String(error))

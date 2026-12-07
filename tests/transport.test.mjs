@@ -56,3 +56,26 @@ test('живая доставка не повторяет уже отправл�
   const files = ['/tmp/a.png', '/tmp/x/b.png', '/tmp/c.png']
   assert.deepEqual(pendingMedia(files, sent, agent), ['/tmp/c.png'])
 })
+
+test('тип определяется по байтам, а копия получает расширение', async () => {
+  const { sniffType, prepareForSend } = await import('../index.js')
+  const os = await import('node:os'); const fs = await import('node:fs'); const path = await import('node:path')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'sniff-'))
+  const blob = path.join(dir, 'a'.repeat(64)) // как attachment: без расширения
+  fs.writeFileSync(blob, Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))
+  assert.deepEqual(sniffType(blob), { ext: '.png', image: true })
+  const ready = prepareForSend(blob, path.join(dir, 'out'))
+  assert.ok(ready.file.endsWith('.png'), 'копия с расширением')
+  assert.equal(ready.image, true)
+  fs.rmSync(dir, { recursive: true, force: true })
+})
+
+test('одно и то же содержимое под двумя путями даёт один ключ', async () => {
+  const { contentKey } = await import('../index.js')
+  const os = await import('node:os'); const fs = await import('node:fs'); const path = await import('node:path')
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hash-'))
+  const a = path.join(dir, 'one.png'); const b = path.join(dir, 'two.bin')
+  fs.writeFileSync(a, 'same-bytes'); fs.writeFileSync(b, 'same-bytes')
+  assert.equal(contentKey(a), contentKey(b))
+  fs.rmSync(dir, { recursive: true, force: true })
+})
