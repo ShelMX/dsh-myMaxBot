@@ -541,7 +541,10 @@ export function apply(ctx, rawConfig) {
   async function call(op, params = {}, approval) {
     const started = Date.now()
     const tool = MCP_TOOLS[op]
-    if (tool && await mcpReady()) {
+    // Отправку в чат MCP-клиенту не показываем (CONN_MCP_HIDE на сервере): доставкой
+    // занимается бот, а агенту этот инструмент только мешает — он зовёт его вместо ответа.
+    const hidden = Array.isArray(cfg.mcpHidden) ? cfg.mcpHidden : ['send_message', 'send_media']
+    if (tool && !hidden.includes(op) && await mcpReady()) {
       try {
         const args = { connection: cfg.connection }
         for (const [key, value] of Object.entries(params)) {
