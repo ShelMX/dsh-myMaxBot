@@ -49,6 +49,8 @@ const HELP = [
   'Можно нажать «/» — MAX покажет команды бота в подсказке.',
   '',
   'Команды:',
+  '/model — какая модель отвечает в треде',
+  '/model <провайдер/модель> — переключить модель треда',
   '/compress — попросить Агента сжать контекст треда',
   '/subagent <задача> — запустить субагента под задачу',
   '/plan — включить режим Plan',
@@ -59,6 +61,7 @@ const HELP = [
 /** Команды, объявленные в MAX: MAX показывает их подсказкой при вводе «/». */
 const COMMANDS = [
   { name: 'help', description: 'Что умеет бот' },
+  { name: 'model', description: 'Модель треда: список или переключение' },
   { name: 'compress', description: 'Сжать контекст треда' },
   { name: 'plan', description: 'План по задаче' },
   { name: 'goal', description: 'Поставить долгую цель' },
@@ -177,15 +180,59 @@ export function chunkText(text, limit) {
   return parts
 }
 
+export function catalogText(catalog, limit = 18) {
+  const groups = catalog?.groups ?? []
+  const lines = []
+  if (catalog?.default?.provider) {
+    lines.push(`Сейчас: ${catalog.default.provider}/${catalog.default.model}`, '')
+  }
+  let count = 0
+  for (const group of groups) {
+    lines.push(`${group.name ?? group.id}:`)
+    for (const model of group.models ?? []) {
+      if (count >= limit) {
+        lines.push('… остальные — в интерфейсе DSH')
+        break
+      }
+      count += 1
+      lines.push(`• ${group.id}/${model.id}${model.name && model.name !== model.id ? ` — ${model.name}` : ''}`)
+    }
+  }
+  lines.push('', 'Переключить: /model <провайдер>/<модель>')
+  return lines.join('\n')
+}
+
+export function catalogButtons(catalog, limit = 9) {
+  const rows = []
+  let row = []
+  for (const group of catalog?.groups ?? []) {
+    for (const model of group.models ?? []) {
+      if (rows.length * 3 + row.length >= limit) break
+      row.push({ type: 'callback', text: model.name?.slice(0, 40) ?? model.id.slice(0, 40), payload: `/model ${group.id}/${model.id}` })
+      if (row.length === 3) { rows.push(row); row = [] }
+    }
+  }
+  if (row.length) rows.push(row)
+  return rows
+}
+
 export function transformCommand(text) {
   const trimmed = String(text ?? '').trim()
   if (!trimmed) return { kind: 'empty' }
   if (trimmed === '/help' || trimmed === '/start') return { kind: 'help' }
+  if (trimmed === '/model') return { kind: 'model-list' }
+  if (trimmed.startsWith('/model ')) {
+    const wanted = trimmed.slice('/model'.length).trim()
+    const slash = wanted.indexOf('/')
+    return slash > 0
+      ? { kind: 'model-set', provider: wanted.slice(0, slash), model: wanted.slice(slash + 1) }
+      : { kind: 'model-set', ambiguous: wanted }
+  }
   if (trimmed === '/compress') {
     return { kind: 'prompt', text: 'Сожми контекст этого треда инструментом compress и ответь одной строкой, что сжато.' }
   }
   if (trimmed === '/plan') {
-    return { kind: 'prompt', text: 'Включи режим Plan и покажи текущий план работ коротко.' }
+    return { kind: 'prompt', text: 'Составь короткий план работ по текущей задаче треда: шаги, проверки, риски. Пока только план — ничего не меняй.' }
   }
   if (trimmed.startsWith('/subagent')) {
     const task = trimmed.slice('/subagent'.length).trim()
@@ -249,6 +296,8 @@ export function apply(ctx, rawConfig) {
     return { signal: controller.signal, done: () => clearTimeout(timer) }
   }
   const denied = new Set()
+  /** Запросы согласования: id → { op, params }, ожидающие «Подтвердить» в MAX. */
+  const pendingApprovals = new Map()
   let state = { marker: null, sessionId: cfg.sessionId || '', chatId: '' }
   let running = true
   let wake = null
@@ -276,16 +325,24 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Один вызов реестра: секрет остаётся на стороне коннектора. */
-  async function call(op, params = {}) {
+  async function call(op, params = {}, approval) {
     const token = (await readFile(cfg.tokenFile, 'utf8')).trim()
     const response = await fetch(`${cfg.apiUrl}/invoke`, {
       method: 'POST',
       headers: { 'x-conn-token': token, 'content-type': 'application/json' },
-      body: JSON.stringify({ connection: cfg.connection, op, params, origin: 'max' }),
+      body: JSON.stringify({
+        connection: cfg.connection,
+        op,
+        params,
+        origin: 'max',
+        ...(approval ? { approval } : {}),
+      }),
     })
     const body = await response.json().catch(() => ({}))
     if (!response.ok || body?.ok === false) {
-      throw new Error(`conn-api ${response.status}: ${String(body?.error ?? body?.text ?? '').slice(0, 200)}`)
+      const error = new Error(`conn-api ${response.status}: ${String(body?.error ?? body?.text ?? '').slice(0, 200)}`)
+      error.payload = body
+      throw error
     }
     return body
   }
@@ -303,6 +360,56 @@ export function apply(ctx, rawConfig) {
       first = false
     }
     return chunks.length
+  }
+
+  /** Картинка из MAX: ссылка в payload живёт недолго — скачиваем сразу. */
+  async function downloadImage(payload, mid, index) {
+    const url = String(payload?.url ?? '')
+    if (!url) return ''
+    const dir = path.join(stateDir, 'inbox')
+    await mkdir(dir, { recursive: true })
+    const ext = /png|jpe?g|webp|gif/i.exec(url)?.[0]?.toLowerCase() ?? 'jpg'
+    const file = path.join(dir, `${mid || Date.now()}-${index}.${ext === 'jpeg' ? 'jpg' : ext}`)
+    const response = await fetch(url)
+    if (!response.ok) throw new Error(`картинка ${response.status}`)
+    await writeFile(file, Buffer.from(await response.arrayBuffer()))
+    return file
+  }
+
+  /** Вложения сообщения → строки для Агента (картинки скачиваются на диск). */
+  async function attachmentNotes(attachments, mid) {
+    const notes = []
+    let index = 0
+    for (const attachment of attachments ?? []) {
+      index += 1
+      if (attachment?.type !== 'image') continue
+      try {
+        const file = await downloadImage(attachment.payload, mid, index)
+        if (file) notes.push(`[картинка] ${file} — посмотри её инструментом read_image и ответь по ней.`)
+      } catch (error) {
+        warn('картинка: не скачал', String(error))
+        notes.push('[картинка] не удалось скачать вложение — попросите прислать ещё раз.')
+      }
+    }
+    return notes
+  }
+
+  /** Каталог моделей DSH: группы провайдеров и их модели. */
+  async function modelCatalog() {
+    return ctx.sessionController.modelCatalog()
+  }
+
+  async function selectThreadModel(provider, model) {
+    const sessionId = await ensureSession()
+    const signal = callSignal(30000)
+    try {
+      const result = await ctx.sessionController.selectModel({ sessionId, provider, model }, signal.signal)
+      state.model = `${provider}/${model}`
+      await saveState()
+      return result?.selected ?? { provider, model }
+    } finally {
+      signal.done()
+    }
   }
 
   async function typing(chatId) {
@@ -440,7 +547,62 @@ export function apply(ctx, rawConfig) {
       }
       return
     }
+    const approvalAsk = /^(approve|deny):([\w-]+)$/.exec(String(text ?? '').trim())
+    if (approvalAsk) {
+      const [, action, id] = approvalAsk
+      const pending = pendingApprovals.get(id)
+      if (!pending) {
+        await send(chatId, 'Этот запрос уже неактуален.').catch(() => {})
+        return
+      }
+      pendingApprovals.delete(id)
+      if (action === 'deny') {
+        await send(chatId, `Отменено: ${pending.op}.`).catch(() => {})
+        return
+      }
+      try {
+        await typing(chatId)
+        const result = await call(pending.op, pending.params, id)
+        await send(chatId, `Выполнено: ${pending.op}. ${String(result?.text ?? '').slice(0, 200)}`.trim())
+      } catch (error) {
+        warn('согласование: не выполнил', String(error))
+        await send(chatId, `Не вышло: ${String(error?.message ?? error).slice(0, 200)}`).catch(() => {})
+      }
+      return
+    }
+
     const command = transformCommand(text)
+    if (command.kind === 'model-list') {
+      try {
+        const catalog = await modelCatalog()
+        const rows = catalogButtons(catalog)
+        const extra = rows.length
+          ? { attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons: rows } }]) }
+          : {}
+        await send(chatId, catalogText(catalog), extra).catch(async () => {
+          await send(chatId, catalogText(catalog))
+        })
+      } catch (error) {
+        warn('модели: каталог не прочитал', String(error))
+        await send(chatId, `Каталог моделей недоступен: ${String(error?.message ?? error).slice(0, 160)}`)
+      }
+      return
+    }
+    if (command.kind === 'model-set') {
+      if (command.ambiguous) {
+        await send(chatId, 'Синтаксис: /model <провайдер>/<модель> — список покажет /model')
+        return
+      }
+      try {
+        await typing(chatId)
+        const selected = await selectThreadModel(command.provider, command.model)
+        await send(chatId, `Модель треда: ${selected.provider}/${selected.model}`)
+      } catch (error) {
+        warn('модели: не переключил', String(error))
+        await send(chatId, `Не переключил: ${String(error?.message ?? error).slice(0, 200)}`)
+      }
+      return
+    }
     if (command.kind === 'empty') {
       await send(chatId, 'Пришло вложение без текста — вложения пока не разбираю.', replyTo ? { reply_to: replyTo } : {}).catch(() => {})
       return
@@ -486,8 +648,10 @@ export function apply(ctx, rawConfig) {
       if (!chatId) return
       state.chatId = chatId
       const text = markupToMarkdown(body?.text ?? '', body?.markup)
+      const notes = await attachmentNotes(body?.attachments, body?.mid)
+      const full = [text, ...notes].filter(Boolean).join('\n\n')
       const replyTo = body?.mid ? String(body.mid) : undefined
-      await handleText(chatId, message?.sender?.user_id ?? '', message?.sender?.name, text, replyTo)
+      await handleText(chatId, message?.sender?.user_id ?? '', message?.sender?.name, full, replyTo)
       return
     }
     if (type === 'message_callback') {
@@ -513,11 +677,17 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  let generation = 0
+  let lastTick = Date.now()
+
   async function loop() {
+    const myGeneration = ++generation
+    lastTick = Date.now()
     await loadState()
     await registerCommands()
     log(`старт: соединение ${cfg.connection}, тред ${state.sessionId || 'создастся при первом сообщении'}`)
-    while (running) {
+    while (running && generation === myGeneration) {
+      lastTick = Date.now()
       try {
         const result = await call('get_updates', {
           timeout: cfg.pollTimeout,
@@ -549,8 +719,16 @@ export function apply(ctx, rawConfig) {
   ctx.effect(() => {
     running = true
     void loop()
+    // Сторож: если цикл опроса встал (сеть, зависший fetch), поднимаем его заново.
+    const watchdog = setInterval(() => {
+      if (!running) return
+      if (Date.now() - lastTick < 180_000) return
+      warn('сторож: опрос не двигался 3 мин — перезапускаю цикл')
+      void loop()
+    }, 60_000)
     return () => {
       running = false
+      clearInterval(watchdog)
       wake?.()
     }
   })
@@ -600,7 +778,98 @@ export function apply(ctx, rawConfig) {
     },
   })
 
+  /** Общий каркас инструментов MAX: один вызов коннектора и короткий вердикт. */
+  function maxTool({ name, description, parameters, execute }) {
+    return ctx.tools.register({
+      name,
+      description,
+      parameters,
+      output: {
+        schema: {
+          type: 'object',
+          properties: { ok: { type: 'boolean' }, text: { type: 'string' } },
+        },
+        render: (_args, value) => [{ type: 'text', text: String(value?.text ?? (value?.ok ? 'готово' : 'не вышло')) }],
+      },
+      execute,
+    })
+  }
+
+  const unregisterEdit = maxTool({
+    name: 'max_edit',
+    description: 'Изменить текст сообщения бота в MAX. Бот может редактировать только свои сообщения; mid берётся из ответа отправки.',
+    parameters: {
+      type: 'object',
+      properties: {
+        message_id: { type: 'string', description: 'mid сообщения бота' },
+        text: { type: 'string', description: 'Новый текст (markdown)' },
+      },
+      required: ['message_id', 'text'],
+    },
+    async execute(args) {
+      try {
+        const result = await call('edit_message', { message_id: String(args?.message_id), text: String(args?.text), format: 'markdown' })
+        return { ok: true, text: `изменено: ${String(result?.text ?? '').slice(0, 120)}` }
+      } catch (error) {
+        return { ok: false, text: `не изменено: ${String(error?.message ?? error).slice(0, 200)}` }
+      }
+    },
+  })
+
+  const unregisterGet = maxTool({
+    name: 'max_get_message',
+    description: 'Прочитать сообщение MAX по mid: текст, вложения, отправитель.',
+    parameters: {
+      type: 'object',
+      properties: { message_id: { type: 'string', description: 'mid сообщения' } },
+      required: ['message_id'],
+    },
+    async execute(args) {
+      try {
+        const result = await call('get_message', { message_id: String(args?.message_id) })
+        return { ok: true, text: String(result?.text ?? '').slice(0, 1500) }
+      } catch (error) {
+        return { ok: false, text: `не прочитано: ${String(error?.message ?? error).slice(0, 200)}` }
+      }
+    },
+  })
+
+  const unregisterDelete = maxTool({
+    name: 'max_delete',
+    description: 'Удалить сообщение MAX по mid. Операция необратимая: ядро коннектора вернёт запрос согласования, бот покажет в MAX кнопки «Подтвердить/Отмена» и выполнит удаление после ответа владельца.',
+    parameters: {
+      type: 'object',
+      properties: { message_id: { type: 'string', description: 'mid сообщения' } },
+      required: ['message_id'],
+    },
+    async execute(args) {
+      const params = { message_id: String(args?.message_id) }
+      try {
+        const result = await call('delete_message', params)
+        return { ok: true, text: `удалено: ${String(result?.text ?? '').slice(0, 120)}` }
+      } catch (error) {
+        const payload = error?.payload
+        if (payload?.status !== 'approval_required' && !payload?.approval) {
+          return { ok: false, text: `не удалено: ${String(error?.message ?? error).slice(0, 200)}` }
+        }
+        const id = String(payload.approval)
+        pendingApprovals.set(id, { op: 'delete_message', params })
+        const chatId = String(state.chatId ?? '')
+        if (!chatId) return { ok: false, text: 'удаление ждёт подтверждения, но чат ещё не известен' }
+        await send(chatId, `Удалить сообщение ${params.message_id}? Это необратимо.`, {
+          attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons: [[
+            { type: 'callback', text: 'Подтвердить', payload: `approve:${id}` },
+            { type: 'callback', text: 'Отмена', payload: `deny:${id}` },
+          ]] } }]),
+        })
+        return { ok: true, text: `запрошено подтверждение в MAX (${id})` }
+      }
+    },
+  })
+
   ctx.effect(() => () => {
-    try { unregister?.() } catch { /* инструмент уже снят */ }
+    for (const off of [unregister, unregisterEdit, unregisterGet, unregisterDelete]) {
+      try { off?.() } catch { /* инструмент уже снят */ }
+    }
   })
 }
