@@ -23,6 +23,7 @@
 import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
+import fs from 'node:fs'
 
 export const name = 'max-bot'
 export const inject = ['sessionController', 'tools']
@@ -45,6 +46,7 @@ const HELP = [
   'Я LuckAI — мост в тред Агента на станции.',
   '',
   'Пишите обычным текстом — сообщение уйдёт Агенту, ответ вернётся сюда.',
+  'Можно нажать «/» — MAX покажет команды бота в подсказке.',
   '',
   'Команды:',
   '/compress — попросить Агента сжать контекст треда',
@@ -54,7 +56,56 @@ const HELP = [
   '/help — эта памятка',
 ].join('\n')
 
-function settingsOf(raw) {
+/** Команды, объявленные в MAX: MAX показывает их подсказкой при вводе «/». */
+const COMMANDS = [
+  { name: 'help', description: 'Что умеет бот' },
+  { name: 'compress', description: 'Сжать контекст треда' },
+  { name: 'plan', description: 'План по задаче' },
+  { name: 'goal', description: 'Поставить долгую цель' },
+  { name: 'subagent', description: 'Отдать задачу субагенту' },
+]
+
+/** Пределы клавиатуры MAX (docs): 30 рядов, 7 кнопок в ряду, 3 для link/open_app/request_*. */
+const KEYBOARD_LIMITS = { rows: 30, perRow: 7, wideTypes: 3 }
+const WIDE_BUTTONS = new Set(['link', 'open_app', 'request_geo_location', 'request_contact'])
+
+/** Кнопка инструмента → формат MAX. Типы: callback|message|link|clipboard. */
+export function normalizeButtons(rows) {
+  if (!Array.isArray(rows) || rows.length === 0) throw new Error('buttons — непустой массив рядов')
+  if (rows.length > KEYBOARD_LIMITS.rows) {
+    throw new Error(`MAX: не больше ${KEYBOARD_LIMITS.rows} рядов, пришло ${rows.length}`)
+  }
+  return rows.map((row, index) => {
+    if (!Array.isArray(row) || row.length === 0) throw new Error(`ряд ${index + 1} пуст`)
+    const wide = row.some(button => WIDE_BUTTONS.has(String(button?.type ?? 'callback')))
+    const cap = wide ? KEYBOARD_LIMITS.wideTypes : KEYBOARD_LIMITS.perRow
+    if (row.length > cap) {
+      throw new Error(`ряд ${index + 1}: ${row.length} кнопок, MAX разрешает ${cap} для типа ${wide ? 'link/open_app/request_*' : 'callback/message/clipboard'}`)
+    }
+    return row.map((button, position) => {
+      const type = String(button?.type ?? 'callback')
+      const text = String(button?.text ?? '').trim()
+      if (!text) throw new Error(`ряд ${index + 1}, кнопка ${position + 1}: нужен text`)
+      if (type === 'link') {
+        const url = String(button?.url ?? button?.payload ?? '')
+        if (!/^https?:\/\//.test(url)) throw new Error(`ряд ${index + 1}, кнопка ${position + 1}: link требует url`)
+        if (url.length > 2048) throw new Error('url длиннее 2048 символов MAX не принимает')
+        return { type, text, url }
+      }
+      if (type === 'message') {
+        // Кнопка присылает заранее заданный текст: им может быть готовая команда.
+        return { type, text, payload: String(button?.payload ?? text) }
+      }
+      if (type === 'clipboard') {
+        return { type, text, payload: String(button?.payload ?? text) }
+      }
+      if (type !== 'callback') throw new Error(`неизвестный тип кнопки: ${type}`)
+      return { type, text, payload: String(button?.payload ?? text) }
+    })
+  })
+}
+
+export function settingsOf(raw) {
   const config = raw && typeof raw === 'object' ? raw : {}
   const out = { ...DEFAULTS }
   for (const key of Object.keys(DEFAULTS)) {
@@ -165,8 +216,23 @@ export function lastAssistantText(records) {
 
 export function apply(ctx, rawConfig) {
   const cfg = settingsOf(rawConfig)
-  const log = (message, extra) => ctx.logger?.info?.(`[max-bot] ${message}`, extra ?? '')
-  const warn = (message, extra) => ctx.logger?.warn?.(`[max-bot] ${message}`, extra ?? '')
+  // Лог дублируем в файл: ctx.logger молчит, когда плагин грузится вне сессии,
+  // и тогда причина «бот не отвечает» не видна ни в журнале, ни в чате.
+  const writeLog = (level, message, extra) => {
+    const line = `${new Date().toISOString()} ${level} ${message}${extra ? ` ${extra}` : ''}\n`
+    try {
+      fs.mkdirSync(cfg.stateDir, { recursive: true })
+      fs.appendFileSync(path.join(cfg.stateDir, 'bot.log'), line)
+    } catch { /* файл лога не критичен */ }
+  }
+  const log = (message, extra) => {
+    writeLog('INFO', message, extra)
+    ctx.logger?.info?.(`[max-bot] ${message}`, extra ?? '')
+  }
+  const warn = (message, extra) => {
+    writeLog('WARN', message, extra)
+    ctx.logger?.warn?.(`[max-bot] ${message}`, extra ?? '')
+  }
 
   const statePath = path.join(cfg.stateDir, 'state.json')
 
@@ -247,7 +313,7 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  /** Тред станции: настроенный, ранее созданный или новый — и он же дальше. */
+/** Тред станции: настроенный, ранее созданный или новый — и он же дальше. */
   async function ensureSession() {
     for (const id of [state.sessionId, cfg.sessionId].filter(Boolean)) {
       try {
@@ -341,7 +407,17 @@ export function apply(ctx, rawConfig) {
       return
     }
     if (command.kind === 'help') {
-      await send(chatId, HELP, replyTo ? { reply_to: replyTo } : {})
+      const rows = [[
+        { type: 'callback', text: 'Сжать контекст', payload: '/compress' },
+        { type: 'callback', text: 'План', payload: '/plan' },
+      ]]
+      const extra = {
+        ...(replyTo ? { reply_to: replyTo } : {}),
+        attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons: rows } }]),
+      }
+      await send(chatId, HELP, extra).catch(async () => {
+        await send(chatId, HELP, replyTo ? { reply_to: replyTo } : {})
+      })
       return
     }
     await typing(chatId)
@@ -384,8 +460,23 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  async function registerCommands() {
+    // Команды объявляются один раз на набор: лишние PATCH-ы MAX считает спамом.
+    const rev = COMMANDS.map(c => c.name).join(',')
+    if (state.commandsRev === rev) return
+    try {
+      await call('set_commands', { commands: JSON.stringify(COMMANDS) })
+      state.commandsRev = rev
+      await saveState()
+      log(`команды объявлены: ${rev}`)
+    } catch (error) {
+      warn('команды: не объявил', String(error))
+    }
+  }
+
   async function loop() {
     await loadState()
+    await registerCommands()
     log(`старт: соединение ${cfg.connection}, тред ${state.sessionId || 'создастся при первом сообщении'}`)
     while (running) {
       try {
@@ -427,7 +518,7 @@ export function apply(ctx, rawConfig) {
 
   const unregister = ctx.tools.register({
     name: 'max_send_buttons',
-    description: 'Отправить сообщение в MAX с inline-кнопками. buttons — ряды: [[{text, payload}]].',
+    description: 'Отправить сообщение в MAX с inline-кнопками. buttons — ряды: [[{type, text, payload|url}]], типы callback|message|link|clipboard; до 30 рядов и 7 (3 для link) кнопок в ряду.',
     parameters: {
       type: 'object',
       properties: {
@@ -454,16 +545,17 @@ export function apply(ctx, rawConfig) {
     async execute(args) {
       const chatId = String(args?.chat_id ?? state.chatId ?? '')
       if (!chatId) return { error: 'чат ещё не известен: сначала кто-то должен написать боту' }
-      const rows = (args?.buttons ?? []).map(row => (row ?? []).map(button => ({
-        type: 'callback',
-        text: String(button?.text ?? ''),
-        payload: String(button?.payload ?? button?.text ?? ''),
-      })))
+      let rows
+      try {
+        rows = normalizeButtons(args?.buttons)
+      } catch (error) {
+        return { error: String(error?.message ?? error) }
+      }
       const result = await call('send_message', {
         chat_id: chatId,
         text: String(args?.text ?? ''),
         format: 'markdown',
-        buttons: JSON.stringify(rows),
+        attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons: rows } }]),
       })
       return { ok: result?.ok !== false, chat_id: chatId }
     },
