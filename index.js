@@ -389,7 +389,7 @@ export function apply(ctx, rawConfig) {
   async function downloadImage(payload, mid, index) {
     const url = String(payload?.url ?? '')
     if (!url) return ''
-    const dir = path.join(stateDir, 'inbox')
+    const dir = path.join(cfg.stateDir, 'inbox')
     await mkdir(dir, { recursive: true })
     const ext = /png|jpe?g|webp|gif/i.exec(url)?.[0]?.toLowerCase() ?? 'jpg'
     const file = path.join(dir, `${mid || Date.now()}-${index}.${ext === 'jpeg' ? 'jpg' : ext}`)
@@ -473,7 +473,7 @@ export function apply(ctx, rawConfig) {
   async function workspaceIdFor(cwd) {
     if (cfg.workspaceId) return cfg.workspaceId
     try {
-      const raw = await readFile(path.join(path.dirname(stateDir), 'storages', 'workspace.json'), 'utf8')
+      const raw = await readFile(path.join(path.dirname(cfg.stateDir), 'storages', 'workspace.json'), 'utf8')
       const data = JSON.parse(raw)
       const tables = data?.tables ?? data
       const workspaces = tables?.workspaces ?? {}
@@ -763,13 +763,16 @@ export function apply(ctx, rawConfig) {
       const text = markupToMarkdown(body?.text ?? '', body?.markup)
       const notes = await attachmentNotes(body?.attachments, body?.mid)
       if (notes.length > 0) {
-        const [vProvider, ...vRest] = modelChoice().split('/')
-        const sees = await acceptsImage(vProvider, vRest.join('/'))
-        if (sees === false) {
-          await send(chatId, `Модель ${modelChoice()} не принимает изображения — я его не увижу. Переключите /model на модель с поддержкой картинок (например inkling-2-mini) и пришлите снова.`)
-          return
+        const chosen = String(state.model ?? '').trim()
+        if (chosen) {
+          const [vProvider, ...vRest] = chosen.split('/')
+          const sees = await acceptsImage(vProvider, vRest.join('/'))
+          if (sees === false) {
+            await send(chatId, `Модель ${chosen} не принимает изображения — я его не увижу. Переключите /model на модель с поддержкой картинок и пришлите снова.`, replyTo ? { reply_to: replyTo } : {})
+            return
+          }
+          if (sees === undefined) warn('картинка: поддержка модели неизвестна, отправляю как есть')
         }
-        if (sees === undefined) warn('картинка: поддержка модели неизвестна, отправляю как есть')
       }
       const full = [text, ...notes].filter(Boolean).join('\n\n')
       const replyTo = body?.mid ? String(body.mid) : undefined
