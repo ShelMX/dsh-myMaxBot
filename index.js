@@ -911,8 +911,10 @@ export function apply(ctx, rawConfig) {
     }
     if (button.startsWith('/force:')) {
       const id = button.slice('/force:'.length)
-      const done = forceQueued(chatId, id)
-      if (!done) await send(chatId, 'Форсировать можно только то, что ждёт в очереди.').catch(() => {})
+      const done = await forceQueued(chatId, id)
+      if (!done) {
+        await send(chatId, 'Форсировать можно только то, что ждёт в очереди.').catch(() => {})
+      }
       return
     }
     if (button === '/dismiss') {
@@ -1044,12 +1046,26 @@ export function apply(ctx, rawConfig) {
     return { queue, index, item: index >= 0 ? queue.items[index] : null }
   }
 
-  function forceQueued(chatId, id) {
+  async function forceQueued(chatId, id) {
     const { queue, index, item } = findQueued(chatId, id)
     if (!queue || !item) return false
     if (item.running) return false
     queue.items.splice(index, 1)
     queue.items.unshift(item)
+    // Форсирование = «не ждать текущего». Останавливаем живой ход в ДСХ
+    // (`cancel` сохраняет очередь), иначе сообщение так и будет ждать конца.
+    if (queue.busy) {
+      queue.forceTarget = item.id
+      if (item.ackMid) {
+        call('edit_message', { message_id: item.ackMid, text: '⏳ форсирую: остановил текущий ход', format: 'markdown', attachments: '[]' }).catch(() => {})
+      }
+      try {
+        await ctx.sessionController.cancel({ sessionId: await ensureSession() })
+        log(`форсирование: остановил текущий ход ради ${item.id}`)
+      } catch (error) {
+        warn('форсирование: текущий ход не остановился', String(error))
+      }
+    }
     return true
 }
 
@@ -1058,9 +1074,17 @@ export function apply(ctx, rawConfig) {
     if (!queue || !item) return false
     item.cancelled = true
     if (!item.running) queue.items.splice(index, 1)
+    // Убираем оба сообщения: квитанцию и само сообщение человека, чтобы в чате
+    // не оставалось «висящих» пузырей без объяснения.
     if (item.ackMid) {
       await call('delete_message', { chat_id: String(chatId), message_id: item.ackMid })
         .catch(error => warn('удалить квитанцию: не вышло', String(error)))
+    }
+    if (item.replyTo) {
+      const deleted = await call('delete_message', { chat_id: String(chatId), message_id: item.replyTo })
+        .then(() => true)
+        .catch(() => false)
+      if (!deleted) warn('удалить сообщение человека: MAX не дал', item.replyTo)
     }
     return true
   }
@@ -1125,7 +1149,17 @@ export function apply(ctx, rawConfig) {
       liveSession = sessionId
       stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
       const answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
+      const queueNow = chatQueues.get(String(chatId))
+      const stoppedForForce = queueNow?.forceTarget && queueNow.forceTarget !== item.id
       stopStatus()
+      if (stoppedForForce) {
+        // Этот ход прервали ради форсированного сообщения: не выдаём его «пустой» ответ за результат.
+        if (ackMid) {
+          await call('edit_message', { message_id: ackMid, text: '⏹ Остановил текущий ход: обрабатываю форсированное сообщение.', format: 'markdown', attachments: '[]' }).catch(() => {})
+        }
+        lastPack.delete(sessionId)
+        return
+      }
       const chunks = chunkText(answer, cfg.maxChunk)
       const [head, ...rest] = chunks
       let replaced = false
