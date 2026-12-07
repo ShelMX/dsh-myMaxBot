@@ -529,6 +529,26 @@ export function apply(ctx, rawConfig) {
       readBefore.done()
     }
 
+    // Выбор модели живёт в живом агенте: после холодного старта (рестарт станции,
+    // выгрузка сессии) он сбрасывается на модель из сессии. Поэтому перед каждым
+    // ходом возвращаем сохранённый выбор — иначе /model «срабатывает» только до
+    // первого перезапуска.
+    if (state.model) {
+      const [chosenProvider, ...chosenRest] = state.model.split('/')
+      const restore = callSignal(15000)
+      try {
+        await ctx.sessionController.selectModel({
+          sessionId,
+          provider: chosenProvider,
+          model: chosenRest.join('/'),
+        }, restore.signal)
+      } catch (error) {
+        warn(`модель: сохранённый выбор ${state.model} не применился`, String(error?.message ?? error))
+      } finally {
+        restore.done()
+      }
+    }
+
     const admission = callSignal(30000)
     try {
       await ctx.sessionController.prompt({
