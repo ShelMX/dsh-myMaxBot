@@ -660,6 +660,10 @@ export function apply(ctx, rawConfig) {
         }
         if (view && typeof view.cursor === 'number') {
           state.sessionId = id
+          if (!state.bound?.[id]) {
+            state.bound = { ...(state.bound ?? {}), [id]: { chat_id: state.chatId ?? '', bound_at: new Date().toISOString() } }
+            await saveState()
+          }
           return id
         }
       } catch {
@@ -672,6 +676,7 @@ export function apply(ctx, rawConfig) {
       ...(workspaceId ? { workspaceId } : {}),
     })
     state.sessionId = created.sessionId
+    state.bound = { ...(state.bound ?? {}), [created.sessionId]: { chat_id: state.chatId ?? '', bound_at: new Date().toISOString() } }
     await saveState()
     try {
       await ctx.sessionController.rename({ sessionId: created.sessionId, title: `MAX · ${cfg.connection}` })
@@ -859,6 +864,39 @@ export function apply(ctx, rawConfig) {
       page.done()
     }
   }
+
+  // Правила треда, привязанного к MAX: подмешиваются в первый шаг хода.
+  const RULES = [
+    'этот тред обслуживает бот MAX, человек пишет из мессенджера.',
+    'вложения отдавай инструментом present (файлы) и read_image (картинки) — бот доставит их в чат сам.',
+    'не вызывай MCP-инструменты MAX и connctl: отправка сообщений не твоя зона.',
+    'отвечай коротким текстом, который читается в мессенджере: без длинных таблиц и простыней.',
+    'если нужен файл с диска — назови путь, бот приложит его к ответу.',
+  ].join(' ')
+  const RULES_MARK = 'MAX-ТРЕД:'
+
+  ctx.on('agent/pre-step', async ({ agent, messages, step }, next) => {
+    const decision = await next()
+    try {
+      if (step !== 1) return decision
+      const sid = String(agent?.sessionId ?? agent?.id ?? '')
+      if (!sid || !state.bound?.[sid]) return decision
+      const list = decision?.messages ?? []
+      if (!Array.isArray(list) || list.some(item => JSON.stringify(item).includes(RULES_MARK))) return decision
+      const injected = {
+        id: `maxbot-rules-${sid}`,
+        role: 'system',
+        source: { kind: 'plugin', plugin: 'dsh-myMaxBot' },
+        content: [{ type: 'text', text: `${RULES_MARK} ${RULES}` }],
+      }
+      log(`инструкции: подмешал в ${sid}`)
+      return { ...decision, messages: [injected, ...list] }
+    } catch (error) {
+      warn('инструкции: не подмешал', String(error))
+      return decision
+    }
+  })
+  log('инструкции треда: хук agent/pre-step зарегистрирован')
 
   // Активные ходы: по ним работают кнопки «форсировать» и «удалить» под статусом.
   const activeTurns = new Map()

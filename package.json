@@ -1,6 +1,6 @@
 {
   "name": "dsh-myMaxBot",
-  "version": "0.5.4",
+  "version": "0.6.0",
   "private": true,
   "type": "module",
   "description": "Мост MAX → DSH: бот принимает сообщения в MAX и ведёт диалог с Агентом в треде станции",
