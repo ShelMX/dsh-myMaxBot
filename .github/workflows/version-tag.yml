@@ -1,0 +1,29 @@
+name: version-tag
+
+# Правило: версия в package.json обязана иметь тег v<version>.
+# Без тега CI красный — тогда «в чате 0.7.0, в GitHub 0.3.4» невозможно.
+on:
+  push:
+    branches: [main]
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Версия из package.json имеет тег
+        run: |
+          version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          echo "package.json: $version"
+          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
+            echo "тег v$version есть"
+          else
+            echo "::error::нет тега v$version — создайте тег и запушьте его вместе с версией"
+            exit 1
+          fi
+      - name: Версия есть в CHANGELOG
+        run: |
+          version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          grep -q "^## $version" CHANGELOG.md || { echo "::error::в CHANGELOG нет раздела ## $version"; exit 1; }
