@@ -51,6 +51,7 @@ const HELP = [
   'Команды:',
   '/model — какая модель отвечает в треде',
   '/model <провайдер/модель> — переключить модель треда',
+  '/vision — кто из моделей видит картинки',
   '/compress — попросить Агента сжать контекст треда',
   '/subagent <задача> — запустить субагента под задачу',
   '/plan — включить режим Plan',
@@ -62,6 +63,7 @@ const HELP = [
 const COMMANDS = [
   { name: 'help', description: 'Что умеет бот' },
   { name: 'model', description: 'Модель треда: список или переключение' },
+  { name: 'vision', description: 'Кто из моделей видит картинки' },
   { name: 'rethread', description: 'Новый тред бота в воркспейсе' },
   { name: 'compress', description: 'Сжать контекст треда' },
   { name: 'plan', description: 'План по задаче' },
@@ -241,6 +243,7 @@ export function transformCommand(text) {
   if (trimmed === '/help' || trimmed === '/start') return { kind: 'help' }
   if (trimmed === '/rethread') return { kind: 'rethread' }
   if (trimmed === '/model') return { kind: 'model-list' }
+  if (trimmed === '/vision') return { kind: 'vision' }
   if (trimmed.startsWith('/model ')) {
     const wanted = trimmed.slice('/model'.length).trim()
     const slash = wanted.indexOf('/')
@@ -415,6 +418,31 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Каталог моделей DSH: группы провайдеров и их модели. */
+  /** Принимает ли модель изображения: спрашиваем каталог LLM, а не догадываемся. */
+  async function acceptsImage(provider, model) {
+    try {
+      const info = await ctx.llm.resolveModelInfo(provider, model, AbortSignal.timeout(8000))
+      return Array.isArray(info?.inputModalities) ? info.inputModalities.includes('image') : undefined
+    } catch (error) {
+      warn(`vision: каталог не ответил про ${provider}/${model}: ${String(error?.message ?? error).slice(0, 120)}`)
+      return undefined
+    }
+  }
+
+  async function visionReport() {
+    const catalog = await modelCatalog()
+    const lines = ['Кто видит картинки:']
+    for (const group of catalog.groups) {
+      lines.push('', `${group.name}:`)
+      for (const item of group.models) {
+        const ok = await acceptsImage(group.id, item.id)
+        lines.push(`  ${ok === true ? '👁 да' : ok === false ? '— нет' : '? неизвестно'}  ${item.name}`)
+      }
+    }
+    lines.push('', 'Включается: DSH → Settings → Models → провайдер → модель → input types (image).')
+    return lines.join('\n')
+  }
+
   async function modelCatalog() {
     return ctx.sessionController.modelCatalog()
   }
@@ -628,6 +656,15 @@ export function apply(ctx, rawConfig) {
       }
       return
     }
+    if (command.kind === 'vision') {
+      try {
+        await send(chatId, await visionReport())
+      } catch (error) {
+        warn('vision: отчёт не собрал', String(error))
+        await send(chatId, `Не смог собрать отчёт: ${String(error?.message ?? error).slice(0, 160)}`)
+      }
+      return
+    }
     if (command.kind === 'model-list') {
       try {
         const catalog = await modelCatalog()
@@ -705,6 +742,15 @@ export function apply(ctx, rawConfig) {
       state.chatId = chatId
       const text = markupToMarkdown(body?.text ?? '', body?.markup)
       const notes = await attachmentNotes(body?.attachments, body?.mid)
+      if (notes.length > 0) {
+        const [vProvider, ...vRest] = modelChoice().split('/')
+        const sees = await acceptsImage(vProvider, vRest.join('/'))
+        if (sees === false) {
+          await send(chatId, `Модель ${modelChoice()} не принимает изображения — я его не увижу. Переключите /model на модель с поддержкой картинок (например inkling-2-mini) и пришлите снова.`)
+          return
+        }
+        if (sees === undefined) warn('картинка: поддержка модели неизвестна, отправляю как есть')
+      }
       const full = [text, ...notes].filter(Boolean).join('\n\n')
       const replyTo = body?.mid ? String(body.mid) : undefined
       await handleText(chatId, message?.sender?.user_id ?? '', message?.sender?.name, full, replyTo)
