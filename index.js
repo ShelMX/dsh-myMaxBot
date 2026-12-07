@@ -370,6 +370,22 @@ export function apply(ctx, rawConfig) {
     return body
   }
 
+  /** Отправить одно сообщение и вернуть его mid (нужно, чтобы потом заменить текст ответом). */
+  async function sendOnce(chatId, text, extra = {}) {
+    const body = await call('send_message', {
+      chat_id: String(chatId),
+      text: monospacePaths(text),
+      format: 'markdown',
+      ...extra,
+    })
+    const payload = body?.payload ?? body
+    const mid = payload?.message?.body?.mid
+      ?? payload?.message?.mid
+      ?? payload?.mid
+      ?? ''
+    return String(mid)
+  }
+
   async function send(chatId, text, extra = {}) {
     const chunks = chunkText(text, cfg.maxChunk)
     let first = true
@@ -735,6 +751,9 @@ export function apply(ctx, rawConfig) {
       return
     }
     await typing(chatId)
+    // Квитанция: человек должен видеть «принял» сразу, а не через минуту.
+    const ackMid = await sendOnce(chatId, '👀 Принял — работаю…', replyTo ? { reply_to: replyTo } : {})
+      .catch((error) => { warn('квитанция: не отправил', String(error)); return '' })
     // MAX гасит «печатает…» через ~10 с — держим индикатор, пока агент думает.
     const keepTyping = setInterval(() => { typing(chatId).catch(() => {}) }, 8000)
     try {
@@ -743,12 +762,34 @@ export function apply(ctx, rawConfig) {
         sessionId = await ensureSession()
       } catch (error) {
         warn('тред: не создал сессию', String(error))
-        await send(chatId, `Агент недоступен: не удалось открыть тред (${String(error?.message ?? error).slice(0, 120)}).`, replyTo ? { reply_to: replyTo } : {})
+        const text = `Агент недоступен: не удалось открыть тред (${String(error?.message ?? error).slice(0, 120)}).`
+        if (ackMid) {
+          await call('edit_message', { message_id: ackMid, text, format: 'markdown' }).catch(async () => {
+            await send(chatId, text, replyTo ? { reply_to: replyTo } : {})
+          })
+        } else {
+          await send(chatId, text, replyTo ? { reply_to: replyTo } : {})
+        }
         return
       }
       try {
         const answer = await answerInSession(sessionId, command.text)
-        await send(chatId, answer, replyTo ? { reply_to: replyTo } : {})
+        // Квитанция превращается в ответ: одно сообщение вместо двух.
+        if (ackMid && [...answer].length <= cfg.maxChunk) {
+          try {
+            await call('edit_message', {
+              message_id: ackMid,
+              text: monospacePaths(answer),
+              format: 'markdown',
+            })
+          } catch (error) {
+            warn('квитанция: не заменил ответом', String(error))
+            await send(chatId, answer, {})
+          }
+        } else {
+          if (ackMid) await call('delete_message', { message_id: ackMid }).catch(() => {})
+          await send(chatId, answer, {})
+        }
       } catch (error) {
         warn('агент: ошибка хода', String(error))
         await send(chatId, `Агент недоступен: ${String(error?.message ?? error).slice(0, 200)}`, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
