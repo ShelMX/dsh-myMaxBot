@@ -19,3 +19,9 @@ test('гард картинок берёт модель из state.model', () =>
   assert.match(source, /const chosen = String\(state\.model/)
   assert.match(source, /acceptsImage\(vProvider/)
 })
+
+test('вложения скачиваются любым типом, а не только image', () => {
+  assert.match(source, /async function downloadAttachment/)
+  assert.match(source, /pdftotext/)
+  assert.equal(source.includes('вложения пока не разбираю'), false)
+})

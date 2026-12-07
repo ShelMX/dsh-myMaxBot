@@ -401,18 +401,44 @@ export function apply(ctx, rawConfig) {
     return chunks.length
   }
 
-  /** Картинка из MAX: ссылка в payload живёт недолго — скачиваем сразу. */
-  async function downloadImage(payload, mid, index) {
+  const ATTACHMENT_LIMIT = 40 * 1024 * 1024
+
+  function extensionOf(payload, url) {
+    const name = String(payload?.filename ?? payload?.name ?? '')
+    const byName = /\.([a-z0-9]{1,6})$/i.exec(name)?.[1]
+    if (byName) return byName.toLowerCase()
+    const byUrl = /\.([a-z0-9]{1,6})(?:[?#]|$)/i.exec(String(url))?.[1]
+    if (byUrl) return byUrl.toLowerCase()
+    const mime = String(payload?.mime_type ?? payload?.mimetype ?? '')
+    const byMime = mime.split('/')[1]?.replace(/[^a-z0-9]/gi, '').slice(0, 6)
+    return byMime ? byMime.toLowerCase() : 'bin'
+  }
+
+  /** Вложение из MAX: ссылка живёт недолго — скачиваем сразу, любое, не только картинку. */
+  async function downloadAttachment(payload, mid, index) {
     const url = String(payload?.url ?? '')
     if (!url) return ''
     const dir = path.join(cfg.stateDir, 'inbox')
     await mkdir(dir, { recursive: true })
-    const ext = /png|jpe?g|webp|gif/i.exec(url)?.[0]?.toLowerCase() ?? 'jpg'
-    const file = path.join(dir, `${mid || Date.now()}-${index}.${ext === 'jpeg' ? 'jpg' : ext}`)
+    const ext = extensionOf(payload, url)
+    const file = path.join(dir, `${mid || Date.now()}-${index}.${ext}`)
     const response = await fetch(url)
-    if (!response.ok) throw new Error(`картинка ${response.status}`)
-    await writeFile(file, Buffer.from(await response.arrayBuffer()))
-    return file
+    if (!response.ok) throw new Error(`вложение ${response.status}`)
+    const buffer = Buffer.from(await response.arrayBuffer())
+    if (buffer.length > ATTACHMENT_LIMIT) {
+      throw new Error(`вложение больше ${Math.round(ATTACHMENT_LIMIT / 1024 / 1024)} МБ`)
+    }
+    await writeFile(file, buffer)
+    return { file, bytes: buffer.length, ext }
+  }
+
+  const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'])
+
+  function fileHint(file, ext) {
+    const base = path.basename(file)
+    if (ext === 'pdf') return `[файл] ${file} (${base}) — PDF: \`pdftotext "${file}" -\` и ответь по содержимому.`
+    if (IMAGE_EXT.has(ext)) return `[картинка] ${file} — посмотри её инструментом read_image и ответь по ней.`
+    return `[файл] ${file} (${base}) — прочитай инструментом read (или своим скриптом) и ответь по содержимому.`
   }
 
   /** Вложения сообщения → строки для Агента (картинки скачиваются на диск). */
@@ -421,13 +447,20 @@ export function apply(ctx, rawConfig) {
     let index = 0
     for (const attachment of attachments ?? []) {
       index += 1
-      if (attachment?.type !== 'image') continue
+      const type = String(attachment?.type ?? '')
+      if (!['image', 'file', 'audio', 'video'].includes(type)) continue
       try {
-        const file = await downloadImage(attachment.payload, mid, index)
-        if (file) notes.push(`[картинка] ${file} — посмотри её инструментом read_image и ответь по ней.`)
+        const saved = await downloadAttachment(attachment?.payload, mid, index)
+        if (!saved) continue
+        const size = `${Math.max(1, Math.round(saved.bytes / 1024))} КБ`
+        if (type === 'image' || IMAGE_EXT.has(saved.ext)) {
+          notes.push(`[картинка] ${saved.file} (${size}) — посмотри её инструментом read_image и ответь по ней.`)
+        } else {
+          notes.push(`${fileHint(saved.file, saved.ext)} Размер ${size}; тип ${type}.`)
+        }
       } catch (error) {
-        warn('картинка: не скачал', String(error))
-        notes.push('[картинка] не удалось скачать вложение — попросите прислать ещё раз.')
+        warn('вложение: не скачал', String(error))
+        notes.push(`[вложение ${type}] скачать не удалось (${String(error?.message ?? error).slice(0, 80)}) — попросите прислать ещё раз.`)
       }
     }
     return notes
@@ -733,7 +766,7 @@ export function apply(ctx, rawConfig) {
       return
     }
     if (command.kind === 'empty') {
-      await send(chatId, 'Пришло вложение без текста — вложения пока не разбираю.', replyTo ? { reply_to: replyTo } : {}).catch(() => {})
+      await send(chatId, 'Вложение без текста не разобрал: этот тип не поддержан — пришлите файл, PDF или картинку.', replyTo ? { reply_to: replyTo } : {}).catch(() => {})
       return
     }
     if (command.kind === 'help') {
@@ -812,7 +845,8 @@ export function apply(ctx, rawConfig) {
       typing(chatId).catch(() => {})
       const text = markupToMarkdown(body?.text ?? '', body?.markup)
       const notes = await attachmentNotes(body?.attachments, body?.mid)
-      if (notes.length > 0) {
+      const hasImage = (body?.attachments ?? []).some(item => String(item?.type ?? '') === 'image')
+      if (hasImage && notes.length > 0) {
         const chosen = String(state.model ?? '').trim()
         if (chosen) {
           const [vProvider, ...vRest] = chosen.split('/')
