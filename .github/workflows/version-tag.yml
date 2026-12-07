@@ -27,7 +27,9 @@ jobs:
         run: |
           version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
           grep -q "Версия: $version" README.md || { echo "::error::README не упоминает Версия: $version"; exit 1; }
-      - name: Версия есть в CHANGELOG
+      - name: Версия есть в CHANGELOG и назван номер
         run: |
           version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
           grep -q "^## $version" CHANGELOG.md || { echo "::error::в CHANGELOG нет раздела ## $version"; exit 1; }
+          awk -v v="$version" '$0 ~ "^## "v" " {found=1} found && /^Номер: (patch|minor|major) — / {ok=1; exit} found && /^## / && $0 !~ "^## "v" " {exit} END {exit ok?0:1}' CHANGELOG.md \
+            || { echo "::error::в разделе ## $version нет строки 'Номер: patch|minor|major — причина'"; exit 1; }
