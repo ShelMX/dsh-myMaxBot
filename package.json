@@ -1,0 +1,19 @@
+{
+  "name": "dsh-myMaxBot",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Мост MAX → DSH: бот принимает сообщения в MAX и ведёт диалог с Агентом в треде станции",
+  "exports": {
+    ".": "./index.js"
+  },
+  "files": ["index.js", "cordis.patch.yml", "README.md"],
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  },
+  "engines": {
+    "node": ">=22"
+  }
+}

@@ -1,0 +1,4 @@
+- insert:
+    - id: max-bot
+      name: 'dsh-myMaxBot'
+      config: {}
