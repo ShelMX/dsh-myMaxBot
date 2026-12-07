@@ -722,7 +722,7 @@ export function apply(ctx, rawConfig) {
         requestId: `max-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: `${text}\n\n[доставка в MAX: бот сам приложит твои картинки и файлы из present; НЕ вызывай connctl/send_media сам — это тратит ход и падает]` }],
+        content: [{ type: 'text', text: `${text}\n\n[ответ уйдёт в MAX; вложения из present бот приложит сам]` }],
       }, admission.signal)
     } finally {
       admission.done()
@@ -903,6 +903,18 @@ export function apply(ctx, rawConfig) {
     }
 
     const button = String(text ?? '').trim()
+    if (button.startsWith('/cancel:')) {
+      const id = button.slice('/cancel:'.length)
+      const done = await cancelQueued(chatId, id)
+      if (!done) await send(chatId, 'Это сообщение уже не в очереди.').catch(() => {})
+      return
+    }
+    if (button.startsWith('/force:')) {
+      const id = button.slice('/force:'.length)
+      const done = forceQueued(chatId, id)
+      if (!done) await send(chatId, 'Форсировать можно только то, что ждёт в очереди.').catch(() => {})
+      return
+    }
     if (button === '/dismiss') {
       const turn = activeTurns.get(String(chatId))
       if (turn?.ackMid) {
@@ -996,8 +1008,86 @@ export function apply(ctx, rawConfig) {
       })
       return
     }
-    await typing(chatId)
-    // Квитанция: человек должен видеть «принял» сразу, а не через минуту.
+    enqueueTurn(chatId, command.text, replyTo)
+  }
+
+  // ---------------------------------------------------------------------------
+  // Очередь ходов: у каждого сообщения своё сообщение-квитанция. Пока агент занят,
+  // следующее ждёт в очереди и носит кнопки «Форсировать»/«Удалить» именно на себе.
+  // ---------------------------------------------------------------------------
+  let turnSeq = 0
+  const chatQueues = new Map() // chatId -> { items: [], busy: false }
+
+  function enqueueTurn(chatId, promptText, replyTo) {
+    const key = String(chatId)
+    const queue = chatQueues.get(key) ?? { items: [], busy: false }
+    chatQueues.set(key, queue)
+    const item = { id: `t${++turnSeq}`, chatId: key, text: promptText, replyTo, ackMid: '', forced: false, cancelled: false, running: false }
+    queue.items.push(item)
+    // Квитанцию ставим сразу и отдельную на каждое сообщение: она принадлежит ему, а не чату.
+    const waiting = queue.busy || queue.items.length > 1
+    const buttons = [[
+      { type: 'callback', text: 'Форсировать', payload: `/force:${item.id}` },
+      { type: 'callback', text: 'Удалить', payload: `/cancel:${item.id}` },
+    ]]
+    sendOnce(chatId, waiting ? `⏳ в очереди · ${queue.items.length}` : '⏳ принял', {
+      ...(replyTo ? { reply_to: replyTo } : {}),
+      ...(waiting ? { attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons } }]) } : {}),
+    }).then((mid) => { item.ackMid = mid }).catch(error => warn('квитанция: не отправил', String(error)))
+      .finally(() => pumpQueue(key))
+  }
+
+  function findQueued(chatId, id) {
+    const queue = chatQueues.get(String(chatId))
+    if (!queue) return { queue: null, index: -1, item: null }
+    const index = queue.items.findIndex(entry => entry.id === id)
+    return { queue, index, item: index >= 0 ? queue.items[index] : null }
+  }
+
+  function forceQueued(chatId, id) {
+    const { queue, index, item } = findQueued(chatId, id)
+    if (!queue || !item) return false
+    if (item.running) return false
+    queue.items.splice(index, 1)
+    queue.items.unshift(item)
+    return true
+}
+
+  async function cancelQueued(chatId, id) {
+    const { queue, index, item } = findQueued(chatId, id)
+    if (!queue || !item) return false
+    item.cancelled = true
+    if (!item.running) queue.items.splice(index, 1)
+    if (item.ackMid) {
+      await call('delete_message', { chat_id: String(chatId), message_id: item.ackMid })
+        .catch(error => warn('удалить квитанцию: не вышло', String(error)))
+    }
+    return true
+  }
+
+  async function pumpQueue(chatId) {
+    const key = String(chatId)
+    const queue = chatQueues.get(key)
+    if (!queue || queue.busy) return
+    const item = queue.items.find(entry => !entry.cancelled)
+    if (!item) return
+    queue.busy = true
+    item.running = true
+    try {
+      await runTurn(item)
+    } finally {
+      item.running = false
+      queue.items = queue.items.filter(entry => entry !== item)
+      queue.busy = false
+      if (queue.items.length) pumpQueue(key)
+      else chatQueues.delete(key)
+    }
+  }
+
+  async function runTurn(item) {
+    const chatId = item.chatId
+    const replyTo = item.replyTo
+    const ackMid = item.ackMid
     const startedAt = Date.now()
     let stage = 'разбираю сообщение'
     let liveSession = ''
@@ -1006,109 +1096,74 @@ export function apply(ctx, rawConfig) {
       const total = Math.floor((Date.now() - startedAt) / 1000)
       return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
     }
-    const statusText = () => {
-      const line = stage === 'агент думает' ? (live || active.get(liveSession) || '🧠 думаю') : stage
-      return `⏳ ${line} · ${elapsed()}`
+    const statusText = () => `⏳ ${stage === 'агент думает' ? (live || active.get(liveSession) || '🧠 думаю') : stage} · ${elapsed()}`
+    // Начали работу: кнопки очереди больше не нужны, это уже не «в очереди».
+    if (ackMid) {
+      call('edit_message', { message_id: ackMid, text: statusText(), format: 'markdown', attachments: '[]' })
+        .catch(() => {})
     }
-    const statusButtons = [[
-      { type: 'callback', text: 'Форсировать', payload: '/force' },
-      { type: 'callback', text: 'Удалить', payload: '/dismiss' },
-    ]]
-    const ackMid = await sendOnce(chatId, statusText(), {
-      ...(replyTo ? { reply_to: replyTo } : {}),
-      attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons: statusButtons } }]),
-    }).catch((error) => { warn('квитанция: не отправил', String(error)); return '' })
-    // Живой статус: перезатираем прошлую строку, а не копим итог.
     const keepStatus = ackMid
       ? setInterval(() => {
           call('edit_message', { message_id: ackMid, text: statusText(), format: 'markdown' })
             .catch(() => {})
         }, 1000)
       : null
-    let stopFollow = () => {}
-    // MAX гасит «печатает…» через ~10 с — держим индикатор, пока агент думает.
-    const stopStatus = () => { if (keepStatus) clearInterval(keepStatus) }
-    let forced = false
-    activeTurns.set(String(chatId), {
-      ackMid,
-      stop: stopStatus,
-      force: () => { forced = true },
-    })
     const keepTyping = setInterval(() => { typing(chatId).catch(() => {}) }, 8000)
+    const stopStatus = () => { if (keepStatus) clearInterval(keepStatus) }
+    let stopFollow = () => {}
     try {
       let sessionId
       try {
         sessionId = await ensureSession()
       } catch (error) {
         warn('тред: не создал сессию', String(error))
-        stopStatus()
         const text = `Агент недоступен: не удалось открыть тред (${String(error?.message ?? error).slice(0, 120)}).`
-        if (ackMid) {
-          await call('edit_message', { message_id: ackMid, text, format: 'markdown', attachments: '[]' }).catch(async () => {
-            await send(chatId, text, replyTo ? { reply_to: replyTo } : {})
-          })
-        } else {
-          await send(chatId, text, replyTo ? { reply_to: replyTo } : {})
-        }
+        await send(chatId, text, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
         return
       }
       stage = 'агент думает'
       liveSession = sessionId
       stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
-      try {
-        const answer = await answerInSession(sessionId, command.text, { forced: () => forced })
-        stopStatus()
-        // Квитанция превращается в ответ: первая часть заменяет её, остальные уходят следом.
-        const chunks = chunkText(answer, cfg.maxChunk)
-        const [head, ...rest] = chunks
-        let replaced = false
-        if (ackMid && head) {
-          try {
-            await call('edit_message', {
-              message_id: ackMid,
-              text: monospacePaths(head),
-              format: 'markdown',
-              attachments: '[]',
-            })
-            replaced = true
-          } catch (error) {
-            warn('квитанция: не заменил ответом', String(error))
-          }
+      const answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
+      stopStatus()
+      const chunks = chunkText(answer, cfg.maxChunk)
+      const [head, ...rest] = chunks
+      let replaced = false
+      if (ackMid && head) {
+        try {
+          await call('edit_message', { message_id: ackMid, text: monospacePaths(head), format: 'markdown', attachments: '[]' })
+          replaced = true
+        } catch (error) {
+          warn('квитанция: не заменил ответом', String(error))
         }
-        if (!replaced && head) await send(chatId, head, {})
-        const packed = lastPack.get(sessionId) ?? []
-        // Одно сообщение на весь пакет: MAX берёт список вложений сразу, тип распознаёт коннектор.
-        if (packed.length) {
-          try {
-            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(packed.slice(0, 10)), type: 'auto' })
-          } catch (error) {
-            const images = packed.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
-            warn('вложения: пачка не ушла', String(error))
-            if (images.length) {
-              try {
-                await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(images.slice(0, 10)), type: 'image' })
-              } catch (second) {
-                warn('картинки: не отправил', String(second))
-              }
+      }
+      if (!replaced && head) await send(chatId, head, {})
+      const packed = lastPack.get(sessionId) ?? []
+      if (packed.length) {
+        try {
+          await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(packed.slice(0, 10)), type: 'auto' })
+        } catch (error) {
+          const images = packed.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
+          warn('вложения: пачка не ушла', String(error))
+          if (images.length) {
+            try {
+              await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(images.slice(0, 10)), type: 'image' })
+            } catch (second) {
+              warn('картинки: не отправил', String(second))
             }
           }
         }
-        lastPack.delete(sessionId)
-        for (const part of rest) {
-          await call('send_message', {
-            chat_id: String(chatId),
-            text: monospacePaths(part),
-            format: 'markdown',
-          })
-        }
-      } catch (error) {
-        warn('агент: ошибка хода', String(error))
-        await send(chatId, `Агент недоступен: ${String(error?.message ?? error).slice(0, 200)}`, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
       }
+      lastPack.delete(sessionId)
+      for (const part of rest) {
+        await call('send_message', { chat_id: String(chatId), text: monospacePaths(part), format: 'markdown' })
+      }
+    } catch (error) {
+      warn('агент: ошибка хода', String(error))
+      await send(chatId, `Агент недоступен: ${String(error?.message ?? error).slice(0, 200)}`, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
     } finally {
-      activeTurns.delete(String(chatId))
       clearInterval(keepTyping)
-      if (keepStatus) clearInterval(keepStatus)
+      stopStatus()
       stopFollow()
       if (liveSession) active.delete(liveSession)
     }
