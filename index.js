@@ -368,28 +368,67 @@ export function apply(ctx, rawConfig) {
       admission.done()
     }
 
-    const pending = callSignal(cfg.replyTimeoutMs + 10000)
-    let waited
-    try {
-      waited = await ctx.sessionController.wait({
-        sessionId,
-        timeoutMs: cfg.replyTimeoutMs,
-        afterSeq: before?.cursor ?? 0,
-        maxMessages: 60,
-      }, pending.signal)
-    } catch (error) {
-      if (error?.name === 'AbortError' || /timeout|abort/i.test(String(error?.message))) {
+    // `wait` держит наблюдение за живым ходом: если сессия была холодной, наблюдение
+    // заканчивается раньше состояния покоя и падает «observation ended before a
+    // stopping state». Поэтому ждём сами: опрашиваем `state`, пока ход не встанет,
+    // и только потом читаем готовые сообщения.
+    const deadline = Date.now() + cfg.replyTimeoutMs
+    let cursor = before?.cursor ?? 0
+    for (;;) {
+      const probe = callSignal(15000)
+      let view
+      try {
+        view = await ctx.sessionController.state({ sessionId }, probe.signal)
+      } catch {
+        view = undefined
+      } finally {
+        probe.done()
+      }
+      if (view && typeof view.cursor === 'number') cursor = view.cursor
+      const finished = view && view.running === false && view.cursor > (before?.cursor ?? -1)
+      if (finished) break
+      if (Date.now() > deadline) {
         return `Агент не ответил за ${Math.round(cfg.replyTimeoutMs / 1000)} с — он занят или спит. Попробуйте ещё раз.`
       }
-      throw error
-    } finally {
-      pending.done()
+      await new Promise(resolve => setTimeout(resolve, 800))
     }
-    const answer = lastAssistantText(waited?.output?.records)
+
+    const answer = await readAnswer(sessionId, before?.cursor ?? 0, cursor)
     if (answer) return answer
-    return waited?.reason === 'timeout'
-      ? `Агент не ответил за ${Math.round(cfg.replyTimeoutMs / 1000)} с — он занят или спит. Попробуйте ещё раз.`
-      : 'Агент не дал текстового ответа (возможно, работал инструментами). Посмотрите тред в интерфейсе.'
+    return 'Агент не дал текстового ответа (возможно, работал инструментами). Посмотрите тред в интерфейсе.'
+  }
+
+  /** Готовые сообщения хода: `wait` без ожидания, а если ход уже закрыт — страница истории. */
+  async function readAnswer(sessionId, afterSeq, cursor) {
+    const attempt = callSignal(20000)
+    try {
+      const waited = await ctx.sessionController.wait({
+        sessionId,
+        timeoutMs: 2000,
+        afterSeq,
+        maxMessages: 60,
+      }, attempt.signal)
+      const text = lastAssistantText(waited?.output?.records)
+      if (text) return text
+    } catch {
+      /* ход закрыт — читаем историю ниже */
+    } finally {
+      attempt.done()
+    }
+    const page = callSignal(20000)
+    try {
+      const events = await ctx.sessionController.events({
+        address: { kind: 'session', sessionId },
+        throughSeq: cursor,
+        maxMessages: 40,
+      }, page.signal)
+      return lastAssistantText(events?.records)
+    } catch (error) {
+      warn('история: не прочитал ответ', String(error))
+      return ''
+    } finally {
+      page.done()
+    }
   }
 
   async function handleText(chatId, userId, name, text, replyTo) {
