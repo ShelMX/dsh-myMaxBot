@@ -335,29 +335,35 @@ export function apply(ctx, rawConfig) {
 
   /** Читает журнал сессии потоком и отдаёт последнюю активность. Возвращает stop(). */
   const followActivity = (sessionId, onLine, since = 0) => {
-    const file = sessionFile(sessionId)
-    if (!file) {
-      warn('журнал: не нашёл файл сессии, статус будет «думаю»')
-      return () => {}
-    }
-    log(`журнал: слежу за ${file}`)
-    const child = spawn('zstd', ['-dc', file], { stdio: ['ignore', 'pipe', 'ignore'] })
-    const lines = readline.createInterface({ input: child.stdout })
-    lines.on('line', (line) => {
+    let lastSeq = 0
+    let stopped = false
+    const tick = async () => {
+      if (stopped) return
       try {
-        const record = JSON.parse(line)
-        if (since && typeof record.time === 'number' && record.time < since) return
-        const text = describeRecord(record)
-        if (text) onLine(text)
+        const view = await ctx.sessionController.state({ sessionId })
+        const cursor = Number(view?.cursor ?? 0)
+        if (cursor > lastSeq) {
+          const page = await ctx.sessionController.events({
+            address: { kind: 'session', sessionId },
+            throughSeq: cursor,
+            maxMessages: 80,
+          })
+          for (const record of page?.records ?? []) {
+            const seq = Number(record?.seq ?? 0)
+            if (seq <= lastSeq) continue
+            lastSeq = seq
+            if (since && typeof record.time === 'number' && record.time < since) continue
+            const text = describeRecord(record)
+            if (text) onLine(text)
+          }
+        }
       } catch {
-        /* неполная строка на хвосте — норм */
+        /* сессия холодная или закрылась — попробуем на следующем тике */
       }
-    })
-    child.on('error', (error) => warn('журнал: не открыл поток', String(error)))
-    return () => {
-      try { lines.close() } catch {}
-      try { child.kill('SIGKILL') } catch {}
+      if (!stopped) setTimeout(tick, 1200)
     }
+    tick()
+    return () => { stopped = true }
   }
 
   ctx.on('session/event', (session, event) => {
@@ -700,7 +706,7 @@ export function apply(ctx, rawConfig) {
         requestId: `max-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text }],
+        content: [{ type: 'text', text: `${text}\n\n[в MAX бот сам приложит к ответу картинки, которые ты покажешь через read_image; отправлять файлы по API не нужно]` }],
       }, admission.signal)
     } finally {
       admission.done()
@@ -767,9 +773,24 @@ export function apply(ctx, rawConfig) {
       }, page.signal)
       const files = []
       const seen = new Set()
+      const add = (file) => {
+        if (!file || !fs.existsSync(file) || seen.has(file)) return
+        seen.add(file)
+        files.push(file)
+      }
       for (const record of events?.records ?? []) {
         if (typeof record.seq === 'number' && record.seq <= afterSeq) continue
-        const parts = record?.data?.message?.content ?? []
+        // Файлы, которые агент объявил через present/deliverables — это и есть «приложил».
+        const data = record?.data ?? {}
+        if (record?.type === 'tool/call' && /present/i.test(String(data.name ?? ''))) {
+          try {
+            const args = JSON.parse(String(data.arguments ?? '{}'))
+            for (const item of args.files ?? []) add(String(item?.path ?? ''))
+          } catch {
+            /* аргументы не JSON — пропускаем */
+          }
+        }
+        const parts = data?.message?.content ?? []
         for (const part of parts) {
           if (part?.type !== 'image') continue
           const id = String(part?.attachment?.attachmentId ?? '')
@@ -777,7 +798,7 @@ export function apply(ctx, rawConfig) {
           if (!/^[0-9a-f]{64}$/.test(sha) || seen.has(sha)) continue
           seen.add(sha)
           const file = path.join(os.homedir(), '.dsh', 'attachments', 'v1', 'objects', sha.slice(0, 2), sha)
-          if (fs.existsSync(file)) files.push(file)
+          add(file)
         }
       }
       return files
@@ -1002,7 +1023,8 @@ export function apply(ctx, rawConfig) {
         if (!replaced && head) await send(chatId, head, {})
         for (const file of lastPack.get(sessionId) ?? []) {
           try {
-            await call('send_media', { chat_id: String(chatId), path: file, type: 'image' })
+            const kind = /\.(png|jpe?g|webp|gif|bmp)$/i.test(file) ? 'image' : 'file'
+            await call('send_media', { chat_id: String(chatId), path: file, type: kind })
           } catch (error) {
             warn('картинка: не отправил', `${file}: ${String(error)}`)
           }
