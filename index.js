@@ -537,6 +537,12 @@ export function apply(ctx, rawConfig) {
   const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'])
 
   function fileHint(file, ext) {
+    if (['mp3', 'm4a', 'ogg', 'wav', 'opus', 'flac'].includes(ext)) {
+      return `[звук] ${file} — я не слышу звук: могу только сохранить файл и назвать его. Если нужен смысл, попросите расшифровку текстом.`
+    }
+    if (['mp4', 'mov', 'webm', 'mkv'].includes(ext)) {
+      return `[видео] ${file} — посмотреть не могу; если важны кадры, пришлите их картинками.`
+    }
     const base = path.basename(file)
     if (ext === 'pdf') return `[файл] ${file} (${base}) — PDF: \`pdftotext "${file}" -\` и ответь по содержимому.`
     if (IMAGE_EXT.has(ext)) return `[картинка] ${file} — посмотри её инструментом read_image и ответь по ней.`
@@ -550,6 +556,11 @@ export function apply(ctx, rawConfig) {
     for (const attachment of attachments ?? []) {
       index += 1
       const type = String(attachment?.type ?? '')
+      if (type === 'sticker' || type === 'emoji') {
+        const code = String(attachment?.payload?.code ?? attachment?.payload?.emoji ?? '')
+        notes.push(`[стикер]${code ? ` ${code}` : ''} — стикер вместо текста; ответьте по смыслу разговора.`)
+        continue
+      }
       if (!['image', 'file', 'audio', 'video'].includes(type)) continue
       try {
         const saved = await downloadAttachment(attachment?.payload, mid, index)
@@ -671,7 +682,7 @@ export function apply(ctx, rawConfig) {
     return created.sessionId
   }
 
-  async function answerInSession(sessionId, text) {
+  async function answerInSession(sessionId, text, options = {}) {
     const readBefore = callSignal(15000)
     let before
     try {
@@ -723,6 +734,11 @@ export function apply(ctx, rawConfig) {
     let misses = 0
     let stalledSince = 0
     for (;;) {
+      // «Форсировать» под статусом: прекращаем ждать и отдаём то, что известно сейчас.
+      if (typeof options.forced === 'function' && options.forced()) {
+        return 'Не стал ждать до конца — вот что известно сейчас: агент ещё работает в треде.\n' +
+          `Откройте тред в ДСХ, если нужен полный отчёт; или пришлите «продолжи», когда он закончит.`
+      }
       const probe = callSignal(15000)
       let view
       let failure = ''
@@ -844,6 +860,9 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // Активные ходы: по ним работают кнопки «форсировать» и «удалить» под статусом.
+  const activeTurns = new Map()
+
   async function handleText(chatId, userId, name, text, replyTo) {
     if (!cfg.allowed.includes(String(userId))) {
       if (!denied.has(String(userId))) {
@@ -874,6 +893,23 @@ export function apply(ctx, rawConfig) {
         warn('согласование: не выполнил', String(error))
         await send(chatId, `Не вышло: ${String(error?.message ?? error).slice(0, 200)}`).catch(() => {})
       }
+      return
+    }
+
+    const button = String(text ?? '').trim()
+    if (button === '/dismiss') {
+      const turn = activeTurns.get(String(chatId))
+      if (turn?.ackMid) {
+        await call('delete_message', { chat_id: String(chatId), message_id: turn.ackMid })
+          .catch(error => warn('удалить статус: не вышло', String(error)))
+      }
+      turn?.stop?.()
+      return
+    }
+    if (button === '/force') {
+      const turn = activeTurns.get(String(chatId))
+      if (turn) turn.force()
+      else await send(chatId, 'Сейчас нечего форсировать: агент свободен.')
       return
     }
 
@@ -968,8 +1004,14 @@ export function apply(ctx, rawConfig) {
       const line = stage === 'агент думает' ? (live || active.get(liveSession) || '🧠 думаю') : stage
       return `⏳ ${line} · ${elapsed()}`
     }
-    const ackMid = await sendOnce(chatId, statusText(), replyTo ? { reply_to: replyTo } : {})
-      .catch((error) => { warn('квитанция: не отправил', String(error)); return '' })
+    const statusButtons = [[
+      { type: 'callback', text: 'Форсировать', payload: '/force' },
+      { type: 'callback', text: 'Удалить', payload: '/dismiss' },
+    ]]
+    const ackMid = await sendOnce(chatId, statusText(), {
+      ...(replyTo ? { reply_to: replyTo } : {}),
+      attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons: statusButtons } }]),
+    }).catch((error) => { warn('квитанция: не отправил', String(error)); return '' })
     // Живой статус: перезатираем прошлую строку, а не копим итог.
     const keepStatus = ackMid
       ? setInterval(() => {
@@ -980,6 +1022,12 @@ export function apply(ctx, rawConfig) {
     let stopFollow = () => {}
     // MAX гасит «печатает…» через ~10 с — держим индикатор, пока агент думает.
     const stopStatus = () => { if (keepStatus) clearInterval(keepStatus) }
+    let forced = false
+    activeTurns.set(String(chatId), {
+      ackMid,
+      stop: stopStatus,
+      force: () => { forced = true },
+    })
     const keepTyping = setInterval(() => { typing(chatId).catch(() => {}) }, 8000)
     try {
       let sessionId
@@ -1002,7 +1050,7 @@ export function apply(ctx, rawConfig) {
       liveSession = sessionId
       stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
       try {
-        const answer = await answerInSession(sessionId, command.text)
+        const answer = await answerInSession(sessionId, command.text, { forced: () => forced })
         stopStatus()
         // Квитанция превращается в ответ: первая часть заменяет её, остальные уходят следом.
         const chunks = chunkText(answer, cfg.maxChunk)
@@ -1022,25 +1070,20 @@ export function apply(ctx, rawConfig) {
         }
         if (!replaced && head) await send(chatId, head, {})
         const packed = lastPack.get(sessionId) ?? []
-        const images = packed.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
-        const others = packed.filter((file) => !images.includes(file))
-        // Картинки — одним сообщением: MAX принимает список вложений сразу.
-        if (images.length) {
+        // Одно сообщение на весь пакет: MAX берёт список вложений сразу, тип распознаёт коннектор.
+        if (packed.length) {
           try {
-            await call('send_media', {
-              chat_id: String(chatId),
-              paths: JSON.stringify(images.slice(0, 10)),
-              type: 'image',
-            })
+            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(packed.slice(0, 10)), type: 'auto' })
           } catch (error) {
-            warn('картинки: не отправил', `${images.length} шт: ${String(error)}`)
-          }
-        }
-        for (const file of others.slice(0, 5)) {
-          try {
-            await call('send_media', { chat_id: String(chatId), paths: JSON.stringify([file]), type: 'file' })
-          } catch (error) {
-            warn('файл: не отправил', `${file}: ${String(error)}`)
+            const images = packed.filter((file) => /\.(png|jpe?g|webp|gif|bmp)$/i.test(file))
+            warn('вложения: пачка не ушла', String(error))
+            if (images.length) {
+              try {
+                await call('send_media', { chat_id: String(chatId), paths: JSON.stringify(images.slice(0, 10)), type: 'image' })
+              } catch (second) {
+                warn('картинки: не отправил', String(second))
+              }
+            }
           }
         }
         lastPack.delete(sessionId)
@@ -1056,6 +1099,7 @@ export function apply(ctx, rawConfig) {
         await send(chatId, `Агент недоступен: ${String(error?.message ?? error).slice(0, 200)}`, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
       }
     } finally {
+      activeTurns.delete(String(chatId))
       clearInterval(keepTyping)
       if (keepStatus) clearInterval(keepStatus)
       stopFollow()
