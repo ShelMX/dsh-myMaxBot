@@ -178,6 +178,38 @@ export function prepareForSend(file, outDir) {
   return { file, image: image || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file) }
 }
 
+const PATH_RE = /\/[^\s`'"\)\]]+\.(?:png|jpe?g|webp|gif|bmp|pdf|md|html|txt|csv|json|zip|mp4|mp3|ogg|wav)/gi
+
+/**
+ * Вложения финального ответа: то, что агент назвал путём в последнем сообщении хода
+ * И отдал через `present`. Промежуточные `present` (найденное по дороге, потом
+ * отброшенное) в чат не уходят. Если путей в тексте нет — берём последнюю пачку present.
+ */
+export function finalAnswerFiles(records, afterSeq = 0, { exists = (file) => fs.existsSync(file) } = {}) {
+  const rows = records.filter((record) => Number(record?.seq ?? 0) > afterSeq)
+  const presented = new Set()
+  let lastPresent = []
+  let finalText = ''
+  for (const record of rows) {
+    const data = record?.data ?? {}
+    if (record?.type === 'deliverables/presented') {
+      const paths = (data.files ?? []).map((file) => file?.path).filter(Boolean)
+      for (const file of paths) presented.add(file)
+      if (paths.length) lastPresent = paths
+    }
+    if (record?.type === 'assistant/message') {
+      const content = data.message?.content
+      if (!Array.isArray(content)) continue
+      const text = content.filter((part) => part?.type === 'text').map((part) => part.text ?? '').join('\n')
+      if (text.trim()) finalText = text
+    }
+  }
+  const mentioned = [...new Set(finalText.match(PATH_RE) ?? [])]
+    .filter((file) => presented.has(file) && exists(file))
+  if (mentioned.length) return mentioned
+  return lastPresent.filter(exists)
+}
+
 export function pendingMedia(files, sent, agentMedia) {
   const name = (file) => String(file).split('/').pop()
   return (files ?? []).filter((file) => file && !sent?.has(file) && !agentMedia?.has(name(file)))
@@ -1480,6 +1512,9 @@ export function apply(ctx, rawConfig) {
       // Доставка считается после оседания событий: `present` часто приходит в следующем
       // ходу (auto-continue), и раньше картинка из него не попадала в окно ответа.
       const delivered = await collectDeliverables(sessionId, startedSeq)
+      // В чат уходят только карточки финального ответа: то, что агент назвал и отдал
+      // в последнем сообщении хода. Промежуточные `present` остаются в ДСХ.
+      delivered.files = finalAnswerFiles(await pageEvents(sessionId, startedSeq), startedSeq)
       lastPackSeq.delete(sessionId)
       // Агент мог отправить текст сам, мимо плагина — тогда свой не дублируем.
       const chunks = chunkText(answer, cfg.maxChunk)
