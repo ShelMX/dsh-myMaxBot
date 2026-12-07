@@ -289,6 +289,7 @@ export function lastAssistantText(records) {
 export function apply(ctx, rawConfig) {
   // Живой статус: последняя активность агента из потока событий сессии.
   const active = new Map() // sessionId → строка активности
+  const lastPack = new Map() // sessionId → картинки последнего хода
   const describe = (event) => {
     const type = String(event?.type ?? '')
     const data = event?.data ?? {}
@@ -713,25 +714,80 @@ export function apply(ctx, rawConfig) {
     // Ждём, пока ход встанет, сколько бы это ни заняло (в MAX уходит ответ,
     // даже если он пришёл через полчаса).
     let cursor = before?.cursor ?? 0
+    let misses = 0
+    let stalledSince = 0
     for (;;) {
       const probe = callSignal(15000)
       let view
+      let failure = ''
       try {
         view = await ctx.sessionController.state({ sessionId }, probe.signal)
-      } catch {
-        view = undefined
+        misses = 0
+      } catch (error) {
+        failure = String(error?.message ?? error)
+        misses += 1
+        // Тред пропал (удалён/снесён) — говорим прямо, а не висим молча.
+        if (misses >= 5 && /not[- ]?found|gone|disposed|unknown session/i.test(failure)) {
+          return `Тред агента пропал (${failure.slice(0, 120)}). Создайте новый командой /rethread и повторите.`
+        }
       } finally {
         probe.done()
       }
       if (view && typeof view.cursor === 'number') cursor = view.cursor
       const finished = view && view.running === false && view.cursor > (before?.cursor ?? -1)
       if (finished) break
+      // Ход не начался: сообщение ушло, но агент к нему не приступил.
+      if (view && view.running === false) {
+        if (!stalledSince) stalledSince = Date.now()
+        if (Date.now() - stalledSince > 120000) {
+          return 'Сообщение принято, но ход не начался (агент занят или упал). Проверьте тред в интерфейсе.'
+        }
+      } else {
+        stalledSince = 0
+      }
       await new Promise(resolve => setTimeout(resolve, 800))
     }
 
     const answer = await readAnswer(sessionId, before?.cursor ?? 0, cursor)
-    if (answer) return answer
-    return 'Агент не дал текстового ответа (возможно, работал инструментами). Посмотрите тред в интерфейсе.'
+    if (answer) {
+      lastPack.set(sessionId, await imagesOfTurn(sessionId, before?.cursor ?? 0, cursor))
+      return answer
+    }
+    // Ход закрылся без текста: либо агент работал только инструментами, либо его снесло.
+    return 'Ход закончился без текстового ответа. Возможно, агент упал или его прервали — посмотрите тред в интерфейсе.'
+
+  /** Картинки, которые агент показал в этом ходу (tool/result с attachment'ом). */
+  async function imagesOfTurn(sessionId, afterSeq, throughSeq) {
+    const page = callSignal(20000)
+    try {
+      const events = await ctx.sessionController.events({
+        address: { kind: 'session', sessionId },
+        throughSeq,
+        maxMessages: 200,
+      }, page.signal)
+      const files = []
+      const seen = new Set()
+      for (const record of events?.records ?? []) {
+        if (typeof record.seq === 'number' && record.seq <= afterSeq) continue
+        const parts = record?.data?.message?.content ?? []
+        for (const part of parts) {
+          if (part?.type !== 'image') continue
+          const id = String(part?.attachment?.attachmentId ?? '')
+          const sha = id.replace(/^sha256:/, '')
+          if (!/^[0-9a-f]{64}$/.test(sha) || seen.has(sha)) continue
+          seen.add(sha)
+          const file = path.join(os.homedir(), '.dsh', 'attachments', 'v1', 'objects', sha.slice(0, 2), sha)
+          if (fs.existsSync(file)) files.push(file)
+        }
+      }
+      return files
+    } catch (error) {
+      warn('картинки хода: не собрал', String(error))
+      return []
+    } finally {
+      page.done()
+    }
+  }
   }
 
   /** Готовые сообщения хода: `wait` без ожидания, а если ход уже закрыт — страница истории. */
@@ -944,6 +1000,14 @@ export function apply(ctx, rawConfig) {
           }
         }
         if (!replaced && head) await send(chatId, head, {})
+        for (const file of lastPack.get(sessionId) ?? []) {
+          try {
+            await call('send_media', { chat_id: String(chatId), path: file, type: 'image' })
+          } catch (error) {
+            warn('картинка: не отправил', `${file}: ${String(error)}`)
+          }
+        }
+        lastPack.delete(sessionId)
         for (const part of rest) {
           await call('send_message', {
             chat_id: String(chatId),
