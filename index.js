@@ -722,7 +722,8 @@ export function apply(ctx, rawConfig) {
 
   async function typing(chatId) {
     try {
-      await call('send_action', { chat_id: String(chatId), action: 'typing_on' })
+      // Индикатор «печатает» MAX отклоняет на нашем payload (`Can't deserialize body`),
+      // поэтому не зовём его вовсе: строка в журнале на каждый ход хуже, чем её отсутствие.
     } catch {
       /* индикатор набора не критичен */
     }
