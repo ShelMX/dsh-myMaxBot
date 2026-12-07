@@ -28,13 +28,15 @@ import path from 'node:path'
 import fs from 'node:fs'
 
 export const name = 'max-bot'
-export const inject = ['sessionController', 'tools']
+export const inject = ['sessionController', 'tools', 'systemPrompt']
 
 const DEFAULTS = {
   connection: 'LuckAI',
   apiUrl: 'http://127.0.0.1:8010',
   tokenFile: '~/.dsh/conn/api-token',
   stateDir: '~/.dsh/maxbot',
+  mcpUrl: 'http://127.0.0.1:8090/mcp',
+  mcpTimeoutMs: 8_000,
   cwd: '/home/user/dsh-test',
   workspaceId: '',
   sessionId: '',
@@ -130,8 +132,29 @@ export function settingsOf(raw) {
     pollTimeout: Number.isFinite(out.pollTimeout) && out.pollTimeout > 0 ? out.pollTimeout : DEFAULTS.pollTimeout,
     replyTimeoutMs: Number.isFinite(out.replyTimeoutMs) && out.replyTimeoutMs > 0 ? out.replyTimeoutMs : DEFAULTS.replyTimeoutMs,
     maxChunk: Number.isFinite(out.maxChunk) && out.maxChunk > 200 ? out.maxChunk : DEFAULTS.maxChunk,
+    mcpTimeoutMs: Number.isFinite(out.mcpTimeoutMs) && out.mcpTimeoutMs > 500 ? out.mcpTimeoutMs : DEFAULTS.mcpTimeoutMs,
   }
 }
+
+/** Операции, у которых есть MCP-двойник: имя операции → имя инструмента `conn-mcp`. */
+const MCP_TOOLS = {
+  send_message: 'max.send_message',
+  edit_message: 'max.edit_message',
+  send_media: 'max.send_media',
+  get_updates: 'max.get_updates',
+  delete_message: 'max.delete_message',
+}
+
+/**
+ * Правила треда как инструкция, а не как хвост в сообщении человека.
+ * Секция системного промпта действует на каждом ходу: её нельзя забыть
+ * приклеить, она не исчезает после /compress и не выглядит как слова владельца.
+ */
+const THREAD_RULES = [
+  'Этот тред подключён к мессенджеру MAX мостом dsh-myMaxBot.',
+  'Ответ и вложения доставляет плагин: не вызывай connctl и max.send_media сам, не пиши, что ты что-то отправил в мессенджер.',
+  'Вложения добавляй инструментом present — плагин приложит их к ответу в MAX.',
+].join(' ')
 
 const MARKS = {
   strong: ['**', '**'],
@@ -438,7 +461,37 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Один вызов реестра: секрет остаётся на стороне коннектора. */
+  /**
+   * Один вызов: сначала MCP (`conn-mcp`), потом прямой `conn-api`.
+   * MCP — это тот же «тупой» коннектор, но один вход; пока он жив, плагин и
+   * агент пользуются одними методами. Каждый вызов пишется в mcp.log.
+   */
   async function call(op, params = {}, approval) {
+    const started = Date.now()
+    const tool = MCP_TOOLS[op]
+    if (tool && await mcpReady()) {
+      try {
+        const args = { connection: cfg.connection }
+        for (const [key, value] of Object.entries(params)) {
+          if (value === undefined) continue
+          args[key] = typeof value === 'string' ? value : JSON.stringify(value)
+        }
+        // Долгий опрос не режем клиентским таймаутом: сервер держит его до pollTimeout.
+        const timeoutMs = op === 'get_updates' ? cfg.pollTimeout * 1000 + 15_000 : cfg.mcpTimeoutMs
+        const result = await mcpCall(tool, args, timeoutMs)
+        if (result?.ok === false) throw Object.assign(new Error(`mcp ${op}: ${String(result.text ?? '').slice(0, 160)}`), { payload: result })
+        mcpFails = 0
+        logCall(op, 'mcp', true, Date.now() - started)
+        return result
+      } catch (error) {
+        // MCP выпал на один вызов — этот идём напрямую. Отключаем MCP совсем только
+        // после трёх сбоев подряд: единичный таймаут не повод терять единый вход.
+        mcpFails += 1
+        if (mcpFails >= 3) mcpProbe = false
+        logCall(op, 'mcp', false, Date.now() - started, `${String(error).slice(0, 110)} (подряд ${mcpFails})`)
+        warn('mcp: вызов не прошёл, иду напрямую', String(error).slice(0, 120))
+      }
+    }
     const token = (await readFile(cfg.tokenFile, 'utf8')).trim()
     const response = await fetch(`${cfg.apiUrl}/invoke`, {
       method: 'POST',
@@ -452,6 +505,8 @@ export function apply(ctx, rawConfig) {
       }),
     })
     const body = await response.json().catch(() => ({}))
+    logCall(op, 'direct', response.ok && body?.ok !== false, Date.now() - started,
+      response.ok ? '' : `HTTP ${response.status}`)
     if (!response.ok || body?.ok === false) {
       const error = new Error(`conn-api ${response.status}: ${String(body?.error ?? body?.text ?? '').slice(0, 200)}`)
       error.payload = body
@@ -461,6 +516,49 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Отправить одно сообщение и вернуть его mid (нужно, чтобы потом заменить текст ответом). */
+  /** JSON-RPC к MCP-серверу коннектора. Возвращает распакованный результат операции. */
+  async function mcpCall(tool, args, timeoutMs = cfg.mcpTimeoutMs) {
+    const response = await fetch(cfg.mcpUrl, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json', accept: 'application/json' },
+      body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcSeq, method: 'tools/call', params: { name: tool, arguments: args } }),
+      signal: AbortSignal.timeout(timeoutMs),
+    })
+    const payload = await response.json().catch(() => ({}))
+    if (!response.ok) throw new Error(`mcp HTTP ${response.status}`)
+    if (payload?.error) throw new Error(`mcp ${tool}: ${String(payload.error.message ?? '').slice(0, 160)}`)
+    const text = payload?.result?.content?.[0]?.text
+    return text ? JSON.parse(text) : {}
+  }
+
+  /** Жив ли MCP: одна проба на жизнь плагина (2 с), дальше по факту вызова. */
+  async function mcpReady() {
+    if (mcpProbe !== null) return mcpProbe
+    try {
+      const response = await fetch(cfg.mcpUrl, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcSeq, method: 'tools/list' }),
+        signal: AbortSignal.timeout(cfg.mcpTimeoutMs),
+      })
+      mcpProbe = response.ok
+    } catch {
+      mcpProbe = false
+    }
+    log(`транспорт: ${mcpProbe ? 'mcp' : 'direct'} (${cfg.mcpUrl})`)
+    return mcpProbe
+  }
+
+  /** Журнал вызовов: одна строка на вызов, без «пачек» — по нему видно, чем шёл каждый. */
+  function logCall(op, via, ok, ms, note = '') {
+    const line = `${new Date().toISOString()} ${via} ${op} ${ok ? 'ok' : 'fail'} ${ms}ms${note ? ` ${note}` : ''}\n`
+    try {
+      fs.appendFileSync(path.join(cfg.stateDir, 'mcp.log'), line)
+    } catch {
+      // журнал не должен ронять бота
+    }
+  }
+
   async function sendOnce(chatId, text, extra = {}) {
     const body = await call('send_message', {
       chat_id: String(chatId),
@@ -722,7 +820,7 @@ export function apply(ctx, rawConfig) {
         requestId: `max-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`,
         sessionId,
         mode: 'queue',
-        content: [{ type: 'text', text: `${text}\n\n[ответ уйдёт в MAX; вложения из present бот приложит сам; не пиши, что сам что-то отправил в мессенджер — доставкой занимается плагин]` }],
+        content: [{ type: 'text', text }],
       }, admission.signal)
     } finally {
       admission.done()
@@ -1276,6 +1374,10 @@ export function apply(ctx, rawConfig) {
 
   let generation = 0
   let lastTick = Date.now()
+  let rpcSeq = 0
+  let mcpProbe = null
+  let mcpFails = 0
+  let pollFails = 0
 
   async function loop() {
     const myGeneration = ++generation
@@ -1291,6 +1393,10 @@ export function apply(ctx, rawConfig) {
           limit: 20,
           ...(state.marker ? { marker: state.marker } : {}),
         })
+        if (pollFails) {
+          log(`опрос: восстановился после ${pollFails} сбо${pollFails === 1 ? 'я' : 'ев'}`)
+          pollFails = 0
+        }
         const raw = result?.raw ?? {}
         if (Number.isFinite(raw.marker)) {
           state.marker = raw.marker
@@ -1305,12 +1411,31 @@ export function apply(ctx, rawConfig) {
           }
         }
       } catch (error) {
-        warn('опрос: ошибка, пауза 3 с', String(error))
-        await new Promise(resolve => { wake = resolve; setTimeout(resolve, 3000) })
+        pollFails += 1
+        const delay = Math.min(2_000 * 2 ** (pollFails - 1), 30_000)
+        // Сетевой промах — норма, MAX-ошибка — повод для строки в логе сразу.
+        const network = /fetch failed|network|ENOTFOUND|ECONN|ETIMEDOUT|aborted|timeout/i.test(String(error))
+        if (pollFails === 1 || !network || pollFails % 10 === 0) {
+          log(`опрос: ${network ? 'сеть моргнула' : 'ошибка MAX'} (${pollFails}), повтор через ${delay} мс: ${String(error).slice(0, 120)}`)
+        }
+        await new Promise(resolve => { wake = resolve; setTimeout(resolve, delay) })
         wake = null
       }
     }
     log('остановлен')
+  }
+
+  try {
+    const promptService = ctx.systemPrompt ?? (typeof ctx.get === 'function' ? ctx.get('systemPrompt') : undefined)
+    if (!promptService?.section) throw new Error(`systemPrompt недоступен из плагина (ключи ctx: ${Object.keys(ctx).slice(0, 12).join(',')})`)
+    promptService.section({
+      name: 'maxbot:thread-rules',
+      order: 950,
+      text: THREAD_RULES,
+    })
+    log('правила треда: зарегистрированы как инструкция системного промпта')
+  } catch (error) {
+    warn('правила треда: инструкцию не зарегистрировал', String(error).slice(0, 160))
   }
 
   ctx.effect(() => {
