@@ -1462,13 +1462,9 @@ export function apply(ctx, rawConfig) {
         startedSeq = baseline.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
         lastPackSeq.set(sessionId, startedSeq)
       }
-      const deliverer = startDeliverer(chatId, sessionId, startedSeq)
-      let answer
-      try {
-        answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
-      } finally {
-        deliverer.stop()
-      }
+      // Доставка — только когда агент ЗАВЕРШИЛ ход. Живая отправка на каждый `present`
+      // выносила в чат промежуточные картинки, которые потом переделывались.
+      let answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
       const queueNow = chatQueues.get(String(chatId))
       const stoppedForForce = queueNow?.forceTarget && queueNow.forceTarget !== item.id
       stopStatus()
@@ -1485,8 +1481,6 @@ export function apply(ctx, rawConfig) {
       // ходу (auto-continue), и раньше картинка из него не попадала в окно ответа.
       const delivered = await collectDeliverables(sessionId, startedSeq)
       lastPackSeq.delete(sessionId)
-      for (const name of delivered.media) deliverer.agentMedia.add(name)
-      for (const file of delivered.files) if (deliverer.sent.has(file)) deliverer.sent.add(file)
       // Агент мог отправить текст сам, мимо плагина — тогда свой не дублируем.
       const chunks = chunkText(answer, cfg.maxChunk)
       const [head, ...rest] = chunks
@@ -1508,15 +1502,14 @@ export function apply(ctx, rawConfig) {
         if (!replaced && head) await send(chatId, head, {})
       }
       // Файлы, которые агент отправил сам, повторно не шлём: сравниваем по имени файла.
-      const files = pendingMedia(delivered.files, deliverer.sent, deliverer.agentMedia)
-        .filter((file) => {
-          const key = contentKey(file)
-          return !key || !deliverer.sentHashes.has(key)
-        })
-      for (const file of files) {
+      const seenHashes = new Set()
+      const files = pendingMedia(delivered.files, new Set(), delivered.media).filter((file) => {
         const key = contentKey(file)
-        if (key) deliverer.sentHashes.add(key)
-      }
+        if (!key) return true
+        if (seenHashes.has(key)) return false
+        seenHashes.add(key)
+        return true
+      })
       if (files.length) {
         const packs = [files.slice(0, 10)]
         for (let index = 10; index < files.length; index += 10) packs.push(files.slice(index, index + 10))
