@@ -735,20 +735,26 @@ export function apply(ctx, rawConfig) {
       return
     }
     await typing(chatId)
-    let sessionId
+    // MAX гасит «печатает…» через ~10 с — держим индикатор, пока агент думает.
+    const keepTyping = setInterval(() => { typing(chatId).catch(() => {}) }, 8000)
     try {
-      sessionId = await ensureSession()
-    } catch (error) {
-      warn('тред: не создал сессию', String(error))
-      await send(chatId, `Агент недоступен: не удалось открыть тред (${String(error?.message ?? error).slice(0, 120)}).`, replyTo ? { reply_to: replyTo } : {})
-      return
-    }
-    try {
-      const answer = await answerInSession(sessionId, command.text)
-      await send(chatId, answer, replyTo ? { reply_to: replyTo } : {})
-    } catch (error) {
-      warn('агент: ошибка хода', String(error))
-      await send(chatId, `Агент недоступен: ${String(error?.message ?? error).slice(0, 200)}`, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
+      let sessionId
+      try {
+        sessionId = await ensureSession()
+      } catch (error) {
+        warn('тред: не создал сессию', String(error))
+        await send(chatId, `Агент недоступен: не удалось открыть тред (${String(error?.message ?? error).slice(0, 120)}).`, replyTo ? { reply_to: replyTo } : {})
+        return
+      }
+      try {
+        const answer = await answerInSession(sessionId, command.text)
+        await send(chatId, answer, replyTo ? { reply_to: replyTo } : {})
+      } catch (error) {
+        warn('агент: ошибка хода', String(error))
+        await send(chatId, `Агент недоступен: ${String(error?.message ?? error).slice(0, 200)}`, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
+      }
+    } finally {
+      clearInterval(keepTyping)
     }
   }
 
@@ -760,6 +766,9 @@ export function apply(ctx, rawConfig) {
       const chatId = String(message?.recipient?.chat_id ?? state.chatId ?? '')
       if (!chatId) return
       state.chatId = chatId
+      // Первое, что видит человек: «печатает…». Скачивание вложения и старт агента
+      // занимают секунды — без этого сообщение выглядит как провалившееся.
+      typing(chatId).catch(() => {})
       const text = markupToMarkdown(body?.text ?? '', body?.markup)
       const notes = await attachmentNotes(body?.attachments, body?.mid)
       if (notes.length > 0) {
