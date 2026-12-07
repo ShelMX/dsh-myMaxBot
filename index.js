@@ -62,6 +62,7 @@ const HELP = [
 const COMMANDS = [
   { name: 'help', description: 'Что умеет бот' },
   { name: 'model', description: 'Модель треда: список или переключение' },
+  { name: 'rethread', description: 'Новый тред бота в воркспейсе' },
   { name: 'compress', description: 'Сжать контекст треда' },
   { name: 'plan', description: 'План по задаче' },
   { name: 'goal', description: 'Поставить долгую цель' },
@@ -220,6 +221,7 @@ export function transformCommand(text) {
   const trimmed = String(text ?? '').trim()
   if (!trimmed) return { kind: 'empty' }
   if (trimmed === '/help' || trimmed === '/start') return { kind: 'help' }
+  if (trimmed === '/rethread') return { kind: 'rethread' }
   if (trimmed === '/model') return { kind: 'model-list' }
   if (trimmed.startsWith('/model ')) {
     const wanted = trimmed.slice('/model'.length).trim()
@@ -421,6 +423,23 @@ export function apply(ctx, rawConfig) {
   }
 
 /** Тред станции: настроенный, ранее созданный или новый — и он же дальше. */
+  /** Воркспейс по пути: сессия без workspaceId попадает в «Ungrouped». */
+  async function workspaceIdFor(cwd) {
+    if (cfg.workspaceId) return cfg.workspaceId
+    try {
+      const raw = await readFile(path.join(path.dirname(stateDir), 'storages', 'workspace.json'), 'utf8')
+      const data = JSON.parse(raw)
+      const tables = data?.tables ?? data
+      const workspaces = tables?.workspaces ?? {}
+      for (const [id, workspace] of Object.entries(workspaces)) {
+        if (workspace?.path === cwd) return id
+      }
+    } catch (error) {
+      warn('воркспейс: реестр не прочитал', String(error))
+    }
+    return ''
+  }
+
   async function ensureSession() {
     for (const id of [state.sessionId, cfg.sessionId].filter(Boolean)) {
       try {
@@ -439,9 +458,10 @@ export function apply(ctx, rawConfig) {
         /* сессии нет — пробуем следующий путь */
       }
     }
+    const workspaceId = await workspaceIdFor(cfg.cwd)
     const created = await ctx.sessionController.create({
       cwd: cfg.cwd,
-      ...(cfg.workspaceId ? { workspaceId: cfg.workspaceId } : {}),
+      ...(workspaceId ? { workspaceId } : {}),
     })
     state.sessionId = created.sessionId
     await saveState()
@@ -572,6 +592,24 @@ export function apply(ctx, rawConfig) {
     }
 
     const command = transformCommand(text)
+    if (command.kind === 'rethread') {
+      try {
+        await typing(chatId)
+        const workspaceId = await workspaceIdFor(cfg.cwd)
+        const created = await ctx.sessionController.create({
+          cwd: cfg.cwd,
+          ...(workspaceId ? { workspaceId } : {}),
+        })
+        state.sessionId = created.sessionId
+        await saveState()
+        await ctx.sessionController.rename({ sessionId: created.sessionId, title: `MAX · ${cfg.connection}` }).catch(() => {})
+        await send(chatId, `Новый тред: ${created.sessionId}\n${workspaceId ? `воркспейс ${workspaceId}` : 'воркспейс не найден — попадёт в Ungrouped'}`)
+      } catch (error) {
+        warn('тред: не пересоздал', String(error))
+        await send(chatId, `Не вышло: ${String(error?.message ?? error).slice(0, 200)}`)
+      }
+      return
+    }
     if (command.kind === 'model-list') {
       try {
         const catalog = await modelCatalog()
