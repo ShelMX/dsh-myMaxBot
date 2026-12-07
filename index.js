@@ -188,7 +188,10 @@ export function catalogText(catalog, limit = 18) {
     lines.push(`Сейчас: ${catalog.default.provider}/${catalog.default.model}`, '')
   }
   let count = 0
+  let first = true
   for (const group of groups) {
+    if (!first) lines.push('')
+    first = false
     lines.push(`${group.name ?? group.id}:`)
     for (const model of group.models ?? []) {
       if (count >= limit) {
@@ -203,18 +206,33 @@ export function catalogText(catalog, limit = 18) {
   return lines.join('\n')
 }
 
-export function catalogButtons(catalog, limit = 9) {
+export function catalogButtons(catalog, limit = 18) {
   const rows = []
-  let row = []
   for (const group of catalog?.groups ?? []) {
     for (const model of group.models ?? []) {
-      if (rows.length * 3 + row.length >= limit) break
-      row.push({ type: 'callback', text: model.name?.slice(0, 40) ?? model.id.slice(0, 40), payload: `/model ${group.id}/${model.id}` })
-      if (row.length === 3) { rows.push(row); row = [] }
+      if (rows.length >= limit) break
+      const label = `${group.name ?? group.id} · ${model.name ?? model.id}`.slice(0, 60)
+      rows.push([{ type: 'callback', text: label, payload: `/model ${group.id}/${model.id}` }])
     }
   }
-  if (row.length) rows.push(row)
   return rows
+}
+
+/**
+ * Пути — моноширинным: MAX понимает `` `code` `` в markdown, но Агент пишет
+ * пути голым текстом. Обёртка не трогает то, что уже в `обратных кавычках`,
+ * и оставляет знаки препинания за кавычкой.
+ */
+export function monospacePaths(text) {
+  const chunks = String(text ?? '').split(/(`[^`]*`)/)
+  return chunks.map((chunk, index) => {
+    if (index % 2 === 1) return chunk
+    return chunk.replace(/(?<![\w`])((?:~\/|\/)[\w./@%+-]{2,})/g, (match) => {
+      const trail = /[.,;:!?)]+$/.exec(match)?.[0] ?? ''
+      const core = trail ? match.slice(0, -trail.length) : match
+      return `\`${core}\`${trail}`
+    })
+  }).join('')
 }
 
 export function transformCommand(text) {
@@ -355,7 +373,7 @@ export function apply(ctx, rawConfig) {
     for (const chunk of chunks) {
       await call('send_message', {
         chat_id: String(chatId),
-        text: chunk,
+        text: monospacePaths(chunk),
         format: 'markdown',
         ...(first ? extra : {}),
       })
@@ -697,6 +715,12 @@ export function apply(ctx, rawConfig) {
       const chatId = String(callback?.message?.recipient?.chat_id ?? state.chatId ?? '')
       if (!chatId) return
       state.chatId = chatId
+      const callbackId = String(callback?.callback_id ?? '')
+      if (callbackId) {
+        // Без answer_callback кнопка в MAX крутится бесконечно, а пользователь
+        // не видит, что нажатие принято.
+        await call('answer_callback', { callback_id: callbackId, notification: 'Принято' }).catch(error => warn('callback: не ответил', String(error)))
+      }
       await handleText(chatId, callback?.user?.user_id ?? '', callback?.user?.name, String(callback?.payload ?? ''), undefined)
     }
   }

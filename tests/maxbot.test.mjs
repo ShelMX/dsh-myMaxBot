@@ -1,6 +1,6 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
-import { markupToMarkdown, chunkText, transformCommand, lastAssistantText, normalizeButtons, settingsOf } from '../index.js'
+import { catalogButtons, catalogText, monospacePaths, markupToMarkdown, chunkText, transformCommand, lastAssistantText, normalizeButtons, settingsOf } from '../index.js'
 
 test('markup: жирный и подчёркивание превращаются в markdown', () => {
   const text = 'Базовое форматирование:\nПодчеркивание\nЖирный'
@@ -59,7 +59,7 @@ test('commands: help/start не уходят Агенту', () => {
 
 test('commands: /compress, /plan, /subagent, /goal превращаются в инструкцию', () => {
   assert.match(transformCommand('/compress').text, /compress/)
-  assert.match(transformCommand('/plan').text, /Plan/)
+  assert.match(transformCommand('/plan').text, /план/i)
   assert.match(transformCommand('/subagent найди баг').text, /субагента.*найди баг/s)
   assert.match(transformCommand('/goal выпуск в 6 утра').text, /выпуск в 6 утра/)
   assert.match(transformCommand('/subagent').text, /Синтаксис/)
@@ -108,4 +108,59 @@ test('config: пустой allowed падает на дефолт, числа п
   const cfg = settingsOf({ allowed: ' , ', pollTimeout: '25' })
   assert.deepEqual(cfg.allowed, ['6049403'])
   assert.equal(cfg.pollTimeout, 25)
+})
+
+test('команда /model: список и переключение', () => {
+  assert.equal(transformCommand('/model').kind, 'model-list')
+  assert.deepEqual(transformCommand('/model ollama/qwen3:4b'), { kind: 'model-set', provider: 'ollama', model: 'qwen3:4b' })
+  assert.deepEqual(transformCommand('/model qwen3'), { kind: 'model-set', ambiguous: 'qwen3' })
+})
+
+test('/plan не обещает переключить режим', () => {
+  const plan = transformCommand('/plan')
+  assert.equal(plan.kind, 'prompt')
+  assert.match(plan.text, /план/i)
+  assert.doesNotMatch(plan.text, /включи режим/i)
+})
+
+const CATALOG = {
+  default: { provider: 'deepseek', model: 'deepseek-v4-flash' },
+  groups: [
+    { id: 'deepseek', name: 'DeepSeek Account', models: [{ id: 'deepseek-v4-flash', name: 'DeepSeek-V4.1-Flash' }] },
+    { id: 'llamacpp', name: 'llama.cpp router', models: [{ id: 'inkling', name: 'Inkling 2 Mini' }, { id: 'bonsai', name: 'Bonsai 2.5' }] },
+  ],
+}
+
+test('каталог: текст с текущей моделью и путями провайдер/модель', () => {
+  const text = catalogText(CATALOG)
+  assert.match(text, /Сейчас: deepseek\/deepseek-v4-flash/)
+  assert.match(text, /deepseek\/deepseek-v4-flash — DeepSeek-V4\.1-Flash/)
+  assert.match(text, /llamacpp\/inkling — Inkling 2 Mini/)
+  assert.match(text, /\/model <провайдер>\/<модель>/)
+})
+
+test('каталог: по одной кнопке в ряду и не больше лимита', () => {
+  const many = { groups: Array.from({ length: 4 }, (_, g) => ({ id: `p${g}`, name: `P${g}`, models: Array.from({ length: 5 }, (_, i) => ({ id: `m${i}`, name: `M${i}` })) })) }
+  const rows = catalogButtons(many)
+  assert.ok(rows.length <= 18)
+  assert.ok(rows.every(row => row.length === 1))
+  for (const row of rows) for (const button of row) {
+    assert.equal(button.type, 'callback')
+    assert.match(button.payload, /^\/model p\d\/m\d$/)
+  }
+})
+
+test('пути — в моноширинный, код не трогаем', () => {
+  assert.equal(monospacePaths('файл /home/user/dsh-test/a.py готов'), 'файл `/home/user/dsh-test/a.py` готов')
+  assert.equal(monospacePaths('уже ` /home/user/x ` внутри'), 'уже ` /home/user/x ` внутри')
+  assert.equal(monospacePaths('путь /home/user/a.py,'), 'путь `/home/user/a.py`,')
+  assert.equal(monospacePaths('домашний ~/.dsh/maxbot/bot.log'), 'домашний `~/.dsh/maxbot/bot.log`')
+})
+
+test('кнопки моделей: одна в ряду, провайдер в подписи', () => {
+  const rows = catalogButtons(CATALOG)
+  assert.ok(rows.length === 3)
+  assert.ok(rows.every(row => row.length === 1))
+  assert.match(rows[1][0].text, /llama\.cpp router · Inkling 2 Mini/)
+  assert.equal(rows[1][0].payload, '/model llamacpp/inkling')
 })
