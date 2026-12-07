@@ -285,6 +285,30 @@ export function lastAssistantText(records) {
 }
 
 export function apply(ctx, rawConfig) {
+  // Живой статус: последняя активность агента из потока событий сессии.
+  const active = new Map() // sessionId → строка активности
+  const describe = (event) => {
+    const type = String(event?.type ?? '')
+    const data = event?.data ?? {}
+    if (type === 'tool/call') return `🔧 ${data.name ?? 'инструмент'}`
+    if (type === 'tool/result') return `✅ ${data.name ?? 'готово'}`
+    if (type === 'assistant/attempt') return '🧠 думаю'
+    if (type === 'assistant/message') return '✍️ пишу ответ'
+    if (type === 'turn/start') return '▶️ начал'
+    if (type === 'turn/end') return '🏁 готово'
+    if (type.startsWith('compaction')) return '🗜 сжимаю контекст'
+    if (type === 'user/message') return '✉️ читаю сообщение'
+    return ''
+  }
+  ctx.on('session/event', (session, event) => {
+    const id = session?.id ?? session?.sessionId
+    if (!id) return
+    const line = describe(event)
+    if (line) {
+      if (!active.has(id)) info(`события сессии пошли: ${String(event?.type ?? '?')}`)
+      active.set(id, line)
+    }
+  })
   const cfg = settingsOf(rawConfig)
   // Лог дублируем в файл: ctx.logger молчит, когда плагин грузится вне сессии,
   // и тогда причина «бот не отвечает» не видна ни в журнале, ни в чате.
@@ -799,11 +823,16 @@ export function apply(ctx, rawConfig) {
     // Квитанция: человек должен видеть «принял» сразу, а не через минуту.
     const startedAt = Date.now()
     let stage = 'разбираю сообщение'
+    let liveSession = ''
     const elapsed = () => {
       const total = Math.floor((Date.now() - startedAt) / 1000)
       return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
     }
-    const statusText = () => `⏳ Работаю ${elapsed()} — ${stage}`
+    const statusText = () => {
+      const live = liveSession ? active.get(liveSession) : ''
+      const line = stage === 'агент думает' ? (live || '🧠 думаю') : stage
+      return `⏳ ${line} · ${elapsed()}`
+    }
     const ackMid = await sendOnce(chatId, statusText(), replyTo ? { reply_to: replyTo } : {})
       .catch((error) => { warn('квитанция: не отправил', String(error)); return '' })
     // Живой статус: перезатираем прошлую строку, а не копим итог.
@@ -811,7 +840,7 @@ export function apply(ctx, rawConfig) {
       ? setInterval(() => {
           call('edit_message', { message_id: ackMid, text: statusText(), format: 'markdown' })
             .catch(() => {})
-        }, 5000)
+        }, 1000)
       : null
     // MAX гасит «печатает…» через ~10 с — держим индикатор, пока агент думает.
     const stopStatus = () => { if (keepStatus) clearInterval(keepStatus) }
@@ -834,6 +863,7 @@ export function apply(ctx, rawConfig) {
         return
       }
       stage = 'агент думает'
+      liveSession = sessionId
       try {
         const answer = await answerInSession(sessionId, command.text)
         stopStatus()
@@ -868,6 +898,7 @@ export function apply(ctx, rawConfig) {
     } finally {
       clearInterval(keepTyping)
       if (keepStatus) clearInterval(keepStatus)
+      if (liveSession) active.delete(liveSession)
     }
   }
 
