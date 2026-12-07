@@ -335,7 +335,11 @@ export function apply(ctx, rawConfig) {
   /** Читает журнал сессии потоком и отдаёт последнюю активность. Возвращает stop(). */
   const followActivity = (sessionId, onLine, since = 0) => {
     const file = sessionFile(sessionId)
-    if (!file) return () => {}
+    if (!file) {
+      warn('журнал: не нашёл файл сессии, статус будет «думаю»')
+      return () => {}
+    }
+    log(`журнал: слежу за ${file}`)
     const child = spawn('zstd', ['-dc', file], { stdio: ['ignore', 'pipe', 'ignore'] })
     const lines = readline.createInterface({ input: child.stdout })
     lines.on('line', (line) => {
@@ -705,7 +709,9 @@ export function apply(ctx, rawConfig) {
     // заканчивается раньше состояния покоя и падает «observation ended before a
     // stopping state». Поэтому ждём сами: опрашиваем `state`, пока ход не встанет,
     // и только потом читаем готовые сообщения.
-    const deadline = Date.now() + cfg.replyTimeoutMs
+    // Никакого дедлайна: ответ агента не должен теряться из-за таймера.
+    // Ждём, пока ход встанет, сколько бы это ни заняло (в MAX уходит ответ,
+    // даже если он пришёл через полчаса).
     let cursor = before?.cursor ?? 0
     for (;;) {
       const probe = callSignal(15000)
@@ -720,9 +726,6 @@ export function apply(ctx, rawConfig) {
       if (view && typeof view.cursor === 'number') cursor = view.cursor
       const finished = view && view.running === false && view.cursor > (before?.cursor ?? -1)
       if (finished) break
-      if (Date.now() > deadline) {
-        return `Агент не ответил за ${Math.round(cfg.replyTimeoutMs / 1000)} с — он занят или спит. Попробуйте ещё раз.`
-      }
       await new Promise(resolve => setTimeout(resolve, 800))
     }
 
