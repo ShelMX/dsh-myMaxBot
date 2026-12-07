@@ -1074,6 +1074,15 @@ export function apply(ctx, rawConfig) {
     if (!queue || !item) return false
     item.cancelled = true
     if (!item.running) queue.items.splice(index, 1)
+    // Видно, что нажатие принято: кнопки сразу снимаем, иначе жмут ещё раз.
+    if (item.ackMid) {
+      await call('edit_message', { message_id: item.ackMid, text: '⏳ удаляю…', format: 'markdown', attachments: '[]' })
+        .catch(() => {})
+    }
+    // Ответ на это сообщение, если он уже ушёл, тоже убираем.
+    for (const mid of [item.answerMid].filter(Boolean)) {
+      await call('delete_message', { chat_id: String(chatId), message_id: mid }).catch(() => {})
+    }
     // Убираем оба сообщения: квитанцию и само сообщение человека, чтобы в чате
     // не оставалось «висящих» пузырей без объяснения.
     if (item.ackMid) {
@@ -1154,6 +1163,7 @@ export function apply(ctx, rawConfig) {
       stopStatus()
       if (stoppedForForce) {
         // Этот ход прервали ради форсированного сообщения: не выдаём его «пустой» ответ за результат.
+        if (queueNow) queueNow.forceTarget = null
         if (ackMid) {
           await call('edit_message', { message_id: ackMid, text: '⏹ Остановил текущий ход: обрабатываю форсированное сообщение.', format: 'markdown', attachments: '[]' }).catch(() => {})
         }
@@ -1166,6 +1176,7 @@ export function apply(ctx, rawConfig) {
       if (ackMid && head) {
         try {
           await call('edit_message', { message_id: ackMid, text: monospacePaths(head), format: 'markdown', attachments: '[]' })
+          item.answerMid = ackMid
           replaced = true
         } catch (error) {
           warn('квитанция: не заменил ответом', String(error))
