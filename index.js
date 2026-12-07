@@ -379,7 +379,13 @@ export function apply(ctx, rawConfig) {
       ...extra,
     })
     const payload = body?.payload ?? body
+    const raw = String(body?.text ?? '')
+    const json = raw.slice(raw.indexOf('{'))
+    let parsed = {}
+    try { parsed = json ? JSON.parse(json) : {} } catch { parsed = {} }
     const mid = payload?.message?.body?.mid
+      ?? parsed?.message?.body?.mid
+      ?? /"mid"\s*:\s*"([^"]+)"/.exec(raw)?.[1]
       ?? payload?.message?.mid
       ?? payload?.mid
       ?? ''
@@ -428,8 +434,14 @@ export function apply(ctx, rawConfig) {
     if (buffer.length > ATTACHMENT_LIMIT) {
       throw new Error(`вложение больше ${Math.round(ATTACHMENT_LIMIT / 1024 / 1024)} МБ`)
     }
-    await writeFile(file, buffer)
-    return { file, bytes: buffer.length, ext }
+    let target = file
+    let realExt = ext
+    if (buffer.subarray(0, 5).toString('latin1') === '%PDF-') {
+      target = file.replace(/\.[a-z0-9]+$/i, '.pdf')
+      realExt = 'pdf'
+    }
+    await writeFile(target, buffer)
+    return { file: target, bytes: buffer.length, ext: realExt }
   }
 
   const IMAGE_EXT = new Set(['png', 'jpg', 'jpeg', 'webp', 'gif', 'bmp'])
@@ -785,9 +797,24 @@ export function apply(ctx, rawConfig) {
     }
     await typing(chatId)
     // Квитанция: человек должен видеть «принял» сразу, а не через минуту.
-    const ackMid = await sendOnce(chatId, '👀 Принял — работаю…', replyTo ? { reply_to: replyTo } : {})
+    const startedAt = Date.now()
+    let stage = 'разбираю сообщение'
+    const elapsed = () => {
+      const total = Math.floor((Date.now() - startedAt) / 1000)
+      return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
+    }
+    const statusText = () => `⏳ Работаю ${elapsed()} — ${stage}`
+    const ackMid = await sendOnce(chatId, statusText(), replyTo ? { reply_to: replyTo } : {})
       .catch((error) => { warn('квитанция: не отправил', String(error)); return '' })
+    // Живой статус: перезатираем прошлую строку, а не копим итог.
+    const keepStatus = ackMid
+      ? setInterval(() => {
+          call('edit_message', { message_id: ackMid, text: statusText(), format: 'markdown' })
+            .catch(() => {})
+        }, 5000)
+      : null
     // MAX гасит «печатает…» через ~10 с — держим индикатор, пока агент думает.
+    const stopStatus = () => { if (keepStatus) clearInterval(keepStatus) }
     const keepTyping = setInterval(() => { typing(chatId).catch(() => {}) }, 8000)
     try {
       let sessionId
@@ -795,6 +822,7 @@ export function apply(ctx, rawConfig) {
         sessionId = await ensureSession()
       } catch (error) {
         warn('тред: не создал сессию', String(error))
+        stopStatus()
         const text = `Агент недоступен: не удалось открыть тред (${String(error?.message ?? error).slice(0, 120)}).`
         if (ackMid) {
           await call('edit_message', { message_id: ackMid, text, format: 'markdown' }).catch(async () => {
@@ -805,23 +833,33 @@ export function apply(ctx, rawConfig) {
         }
         return
       }
+      stage = 'агент думает'
       try {
         const answer = await answerInSession(sessionId, command.text)
-        // Квитанция превращается в ответ: одно сообщение вместо двух.
-        if (ackMid && [...answer].length <= cfg.maxChunk) {
+        stopStatus()
+        // Квитанция превращается в ответ: первая часть заменяет её, остальные уходят следом.
+        const chunks = chunkText(answer, cfg.maxChunk)
+        const [head, ...rest] = chunks
+        let replaced = false
+        if (ackMid && head) {
           try {
             await call('edit_message', {
               message_id: ackMid,
-              text: monospacePaths(answer),
+              text: monospacePaths(head),
               format: 'markdown',
             })
+            replaced = true
           } catch (error) {
             warn('квитанция: не заменил ответом', String(error))
-            await send(chatId, answer, {})
           }
-        } else {
-          if (ackMid) await call('delete_message', { message_id: ackMid }).catch(() => {})
-          await send(chatId, answer, {})
+        }
+        if (!replaced && head) await send(chatId, head, {})
+        for (const part of rest) {
+          await call('send_message', {
+            chat_id: String(chatId),
+            text: monospacePaths(part),
+            format: 'markdown',
+          })
         }
       } catch (error) {
         warn('агент: ошибка хода', String(error))
@@ -829,6 +867,7 @@ export function apply(ctx, rawConfig) {
       }
     } finally {
       clearInterval(keepTyping)
+      if (keepStatus) clearInterval(keepStatus)
     }
   }
 
