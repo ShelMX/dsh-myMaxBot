@@ -20,7 +20,7 @@
  * переживает отсутствие каталогов и пустые строки.
  */
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, readdir, stat, unlink } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
 import os from 'node:os'
@@ -1516,6 +1516,9 @@ export function apply(ctx, rawConfig) {
   }
 
   async function handleUpdate(update) {
+    // Тред общий на все экземпляры: перед решением «создавать ли» читаем состояние с диска,
+    // иначе второе окно создаст второй тред на то же сообщение.
+    if (!state.sessionId) await loadState().catch(() => {})
     const type = update?.update_type
     if (type === 'message_created') {
       const message = update?.message ?? {}
@@ -1575,6 +1578,45 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // Заявка на событие: Desktop поднимает несколько экземпляров плагина (по одному на
+  // окно), и все они опрашивают одного бота. Без заявки MAX-событие обработали бы все —
+  // человек получил бы столько ответов, сколько окон открыто. Побеждает тот, кто первым
+  // создаст файл заявки (`wx` — атомарно); остальным достаётся EEXIST и они молчат.
+  let claimCount = 0
+  async function pruneClaims(dir) {
+    try {
+      const names = await readdir(dir)
+      if (names.length < 400) return
+      const stats = await Promise.all(names.map(async (name) => {
+        const full = path.join(dir, name)
+        const info = await stat(full).catch(() => null)
+        return { full, at: info?.mtimeMs ?? 0 }
+      }))
+      stats.sort((a, b) => b.at - a.at)
+      await Promise.all(stats.slice(300).map((item) => unlink(item.full).catch(() => {})))
+    } catch (error) {
+      warn('заявки: не убрал старые', String(error))
+    }
+  }
+
+  async function claimUpdate(update) {
+    const id = String(update?.update_id ?? update?.id ?? '')
+    if (!id) return true
+    const dir = path.join(cfg.stateDir, 'claims')
+    try {
+      await mkdir(dir, { recursive: true })
+      await writeFile(path.join(dir, id), String(process.pid), { flag: 'wx' })
+    } catch (error) {
+      if (error?.code === 'EEXIST') return false
+      warn('заявка: не создал', String(error))
+      return true
+    }
+    claimCount += 1
+    if (claimCount % 100 === 0) await pruneClaims(dir)
+    await writeFile(path.join(dir, 'last'), id).catch(() => {})
+    return true
+  }
+
   let generation = 0
   let lastTick = Date.now()
   let rpcSeq = 0
@@ -1608,6 +1650,8 @@ export function apply(ctx, rawConfig) {
         for (const update of raw.updates ?? []) {
           if (!running) break
           try {
+            // Свежий ли я: другой экземпляр мог уже ответить на это событие.
+            if (!(await claimUpdate(update))) continue
             await handleUpdate(update)
           } catch (error) {
             warn('событие: не обработал', String(error))

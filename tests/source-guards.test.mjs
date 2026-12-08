@@ -35,3 +35,17 @@ test('лог вложений не читает delivered до объявлен�
   assert.ok(decl > 0 && use > 0, 'обе строки должны существовать')
   assert.ok(decl < use, 'лог обязан идти после объявления delivered')
 })
+
+test('событие обрабатывает один экземпляр: заявка до handleUpdate', () => {
+  // Desktop поднимает плагин по одному на окно; без заявки на одно сообщение
+  // приходило бы столько ответов, сколько окон открыто.
+  assert.match(source, /async function claimUpdate/)
+  const claim = source.indexOf('if (!(await claimUpdate(update))) continue')
+  const handle = source.indexOf('await handleUpdate(update)', claim)
+  assert.ok(claim > 0 && handle > claim, 'заявка обязана быть до обработки')
+  assert.match(source, /flag: 'wx'/, 'заявка создаётся атомарно')
+})
+
+test('перед созданием треда состояние перечитывается', () => {
+  assert.match(source, /if \(!state\.sessionId\) await loadState\(\)/)
+})
