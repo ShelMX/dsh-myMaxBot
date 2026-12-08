@@ -918,10 +918,10 @@ export function apply(ctx, rawConfig) {
       }
     }
     const workspaceId = await workspaceIdFor(cfg.cwd)
-    const created = await ctx.sessionController.create({
-      cwd: cfg.cwd,
-      ...(workspaceId ? { workspaceId } : {}),
-    })
+    // Ядро принимает либо workspaceId, либо cwd: передать оба — отказ.
+    const created = await ctx.sessionController.create(
+      workspaceId ? { workspaceId } : { cwd: cfg.cwd },
+    )
     state.sessionId = created.sessionId
     state.bound = { ...(state.bound ?? {}), [created.sessionId]: { chat_id: state.chatId ?? '', bound_at: new Date().toISOString() } }
     await saveState()
@@ -1600,7 +1600,13 @@ export function apply(ctx, rawConfig) {
   }
 
   async function claimUpdate(update) {
-    const id = String(update?.update_id ?? update?.id ?? '')
+    // В MAX у события нет update_id: его опознаёт сообщение (mid) или колбэк.
+    const message = update?.message ?? update?.callback?.message
+    const id = String(
+      update?.update_id ?? update?.id ?? message?.id ?? update?.callback?.callback_id ?? '',
+    ) || [update?.update_type, update?.timestamp, message?.sender?.user_id, message?.chat_id]
+      .filter((part) => part !== undefined && part !== null)
+      .join(':')
     if (!id) return true
     const dir = path.join(cfg.stateDir, 'claims')
     try {

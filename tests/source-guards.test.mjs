@@ -49,3 +49,19 @@ test('событие обрабатывает один экземпляр: за�
 test('перед созданием треда состояние перечитывается', () => {
   assert.match(source, /if \(!state\.sessionId\) await loadState\(\)/)
 })
+
+test('тред создаётся либо по workspaceId, либо по cwd — не по обоим', () => {
+  // Живой дефект 0.13.4: обе подсказки уходили вместе, и ядро отвечало
+  // «session.create accepts workspaceId or cwd, not both» — тред не открывался.
+  const call = source.indexOf('ctx.sessionController.create(')
+  assert.ok(call > 0, 'вызов создания сессии должен существовать')
+  const body = source.slice(call, call + 400)
+  assert.match(body, /workspaceId \? \{ workspaceId \} : \{ cwd: cfg\.cwd \}/)
+  assert.doesNotMatch(body, /cwd: cfg\.cwd,\s*\n\s*\.\.\.\(workspaceId/, 'оба аргумента сразу запрещены')
+})
+
+test('заявка опознаёт событие по mid: update_id у MAX нет', () => {
+  // Пустой ключ означал «заявку не с кем сверять» и все экземпляры отвечали.
+  assert.match(source, /message\?\.id \?\? update\?\.callback\?\.callback_id/)
+  assert.match(source, /update\?\.update_type, update\?\.timestamp/)
+})
