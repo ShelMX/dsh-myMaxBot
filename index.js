@@ -25,6 +25,7 @@ import { spawn } from 'node:child_process'
 import readline from 'node:readline'
 import os from 'node:os'
 import { createLeader } from './lib/leader.mjs'
+import { claimEvent, eventKey } from './lib/claim.mjs'
 import path from 'node:path'
 import fs from 'node:fs'
 import zlib from 'node:zlib'
@@ -1607,31 +1608,14 @@ export function apply(ctx, rawConfig) {
   }
 
   async function claimUpdate(update) {
-    // В MAX у события нет update_id: его опознаёт сообщение (mid) или колбэк.
-    const message = update?.message ?? update?.callback?.message
-    const id = String(
-      update?.update_id ?? update?.id ?? message?.id ?? update?.callback?.callback_id ?? '',
-    ) || [update?.update_type, update?.timestamp, message?.sender?.user_id, message?.chat_id]
-      .filter((part) => part !== undefined && part !== null)
-      .join(':')
-    if (!id) return true
-    const dir = path.join(cfg.stateDir, 'claims')
-    try {
-      await mkdir(dir, { recursive: true })
-      await writeFile(path.join(dir, id), String(process.pid), { flag: 'wx' })
-    } catch (error) {
-      if (error?.code === 'EEXIST') return false
-      warn('заявка: не создал', String(error))
-      return true
-    }
+    const key = eventKey(update)
+    const taken = await claimEvent(path.join(cfg.stateDir, 'claims'), key, process.pid)
+    if (!taken) return false
     claimCount += 1
-    if (claimCount % 100 === 0) await pruneClaims(dir)
-    await writeFile(path.join(dir, 'last'), id).catch(() => {})
+    if (claimCount % 100 === 0) await pruneClaims(path.join(cfg.stateDir, 'claims'))
     return true
   }
 
-  // Вождя выбираем файлом: Desktop поднимает плагин по одному на окно, и без
-  // выбора все экземпляры опрашивают MAX (ответы дублируются, приходит 429).
   const leader = createLeader({
     file: path.join(cfg.stateDir, 'leader.json'),
     onTake: (pid) => log(`вождь: опрос за этим экземпляром (pid ${pid})`),
@@ -1641,6 +1625,7 @@ export function apply(ctx, rawConfig) {
 
   let generation = 0
   let lastTick = Date.now()
+  let loopInFlight = null
   let rpcSeq = 0
   let mcpProbe = null
   let mcpFails = 0
@@ -1670,6 +1655,9 @@ export function apply(ctx, rawConfig) {
           log(`опрос: восстановился после ${pollFails} сбо${pollFails === 1 ? 'я' : 'ев'}`)
           pollFails = 0
         }
+        // Пока шёл долгий опрос, цикл могли перезапустить (сторож): тогда этот
+        // ответ уже обработан другим проходом, второй раз его не трогаем.
+        if (generation !== myGeneration) break
         const raw = result?.raw ?? {}
         if (Number.isFinite(raw.marker)) {
           state.marker = raw.marker
@@ -1716,13 +1704,15 @@ export function apply(ctx, rawConfig) {
 
   ctx.effect(() => {
     running = true
-    void loop()
+    loopInFlight = loop().finally(() => { loopInFlight = null })
+    void loopInFlight
     // Сторож: если цикл опроса встал (сеть, зависший fetch), поднимаем его заново.
     const watchdog = setInterval(() => {
       if (!running) return
       if (Date.now() - lastTick < 180_000) return
       warn('сторож: опрос не двигался 3 мин — перезапускаю цикл')
-      void loop()
+      if (!loopInFlight) loopInFlight = loop().finally(() => { loopInFlight = null })
+      void loopInFlight
     }, 60_000)
     return () => {
       running = false

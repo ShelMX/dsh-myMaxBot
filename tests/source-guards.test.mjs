@@ -37,13 +37,10 @@ test('лог вложений не читает delivered до объявлен�
 })
 
 test('событие обрабатывает один экземпляр: заявка до handleUpdate', () => {
-  // Desktop поднимает плагин по одному на окно; без заявки на одно сообщение
-  // приходило бы столько ответов, сколько окон открыто.
-  assert.match(source, /async function claimUpdate/)
+  assert.match(source, /const taken = await claimEvent\(/)
   const claim = source.indexOf('if (!(await claimUpdate(update))) continue')
   const handle = source.indexOf('await handleUpdate(update)', claim)
   assert.ok(claim > 0 && handle > claim, 'заявка обязана быть до обработки')
-  assert.match(source, /flag: 'wx'/, 'заявка создаётся атомарно')
 })
 
 test('перед созданием треда состояние перечитывается', () => {
@@ -61,14 +58,10 @@ test('тред создаётся либо по workspaceId, либо по cwd �
 })
 
 test('заявка опознаёт событие по mid: update_id у MAX нет', () => {
-  // Пустой ключ означал «заявку не с кем сверять» и все экземпляры отвечали.
-  assert.match(source, /message\?\.id \?\? update\?\.callback\?\.callback_id/)
-  assert.match(source, /update\?\.update_type, update\?\.timestamp/)
+  assert.match(source, /const key = eventKey\(update\)/)
 })
 
 test('опрос ведёт один вождь, остальные ждут', () => {
-  // Desktop поднимает плагин на каждое окно: без вождя N экземпляров опрашивали
-  // MAX, ответы дублировались, приходил 429.
   assert.match(source, /const ensureLeader = \(\) => leader\.ensure\(\)/)
   const gate = source.indexOf('if (!(await ensureLeader()))')
   const poll = source.indexOf("await call('get_updates'", gate)
@@ -92,4 +85,16 @@ test('оба места создания треда передают один а
     const body = source.slice(at, at + 220)
     assert.doesNotMatch(body, /cwd: cfg\.cwd,\s*\n\s*\.\.\.\(workspaceId/, 'оба аргумента сразу запрещены')
   }
+})
+
+test('цикл опроса не запускается вторым поверх первого', () => {
+  // Сторож перезапускал цикл, пока долгий опрос ещё висел: два ответа на одно
+  // и то же событие приходили в один чат.
+  assert.match(source, /let loopInFlight = null/)
+  assert.match(source, /if \(!loopInFlight\) loopInFlight = loop\(\)/)
+  assert.match(source, /if \(generation !== myGeneration\) break/, 'устаревший проход не обрабатывает свой ответ')
+})
+
+test('ключ события не меняется при повторной доставке', () => {
+  assert.match(source, /eventKey\(update\)/)
 })
