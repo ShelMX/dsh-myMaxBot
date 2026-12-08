@@ -68,12 +68,28 @@ test('заявка опознаёт событие по mid: update_id у MAX н
 
 test('опрос ведёт один вождь, остальные ждут', () => {
   // Desktop поднимает плагин на каждое окно: без вождя N экземпляров опрашивали
-  // MAX, ответы дублировались, приходил 429. Замок — файл с pid и отметкой.
-  assert.match(source, /async function ensureLeader/)
+  // MAX, ответы дублировались, приходил 429.
+  assert.match(source, /const ensureLeader = \(\) => leader\.ensure\(\)/)
   const gate = source.indexOf('if (!(await ensureLeader()))')
   const poll = source.indexOf("await call('get_updates'", gate)
   assert.ok(gate > 0 && poll > gate, 'проверка вождя обязана идти до опроса')
-  assert.match(source, /LEADER_TTL = 15_000/)
-  assert.match(source, /process\.kill\(pid, 0\)/, 'мёртвый pid освобождает замок')
   assert.match(source, /await dropLeadership\(\)/, 'выход отдаёт замок')
+})
+
+test('состояние пишется атомарно и читается терпимо', () => {
+  // Два экземпляра писали state.json одновременно: на чтении было
+  // «Unexpected non-whitespace character after JSON», sessionId терялся,
+  // и каждый экземпляр заново создавал тред.
+  assert.match(source, /const tmpPath = `\$\{statePath\}\.\$\{process\.pid\}\.tmp`/)
+  assert.match(source, /await rename\(tmpPath, statePath\)/)
+  assert.match(source, /raw\.slice\(0, raw\.lastIndexOf\('\}'\) \+ 1\)/)
+})
+
+test('оба места создания треда передают один аргумент', () => {
+  const calls = [...source.matchAll(/ctx\.sessionController\.create\(/g)].map((m) => m.index)
+  assert.equal(calls.length, 2, 'ожидаем два места: обычный тред и /rethread')
+  for (const at of calls) {
+    const body = source.slice(at, at + 220)
+    assert.doesNotMatch(body, /cwd: cfg\.cwd,\s*\n\s*\.\.\.\(workspaceId/, 'оба аргумента сразу запрещены')
+  }
 })

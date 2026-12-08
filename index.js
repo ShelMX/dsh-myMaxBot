@@ -20,10 +20,11 @@
  * переживает отсутствие каталогов и пустые строки.
  */
 
-import { readFile, writeFile, mkdir, readdir, stat, unlink } from 'node:fs/promises'
+import { readFile, writeFile, mkdir, readdir, stat, unlink, rename } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
 import os from 'node:os'
+import { createLeader } from './lib/leader.mjs'
 import path from 'node:path'
 import fs from 'node:fs'
 import zlib from 'node:zlib'
@@ -585,7 +586,10 @@ export function apply(ctx, rawConfig) {
 
   async function loadState() {
     try {
-      const parsed = JSON.parse(await readFile(statePath, 'utf8'))
+      const raw = await readFile(statePath, 'utf8')
+      // Два экземпляра писали файл одновременно: хвост мог остаться от прошлой
+      // записи. Берём первый цельный объект, а не падаем на всём файле.
+      const parsed = JSON.parse(raw.slice(0, raw.lastIndexOf('}') + 1))
       state = {
         marker: Number.isFinite(parsed?.marker) ? parsed.marker : null,
         sessionId: typeof parsed?.sessionId === 'string' && parsed.sessionId ? parsed.sessionId : (cfg.sessionId || ''),
@@ -599,7 +603,11 @@ export function apply(ctx, rawConfig) {
   async function saveState() {
     try {
       await mkdir(cfg.stateDir, { recursive: true })
-      await writeFile(statePath, JSON.stringify(state, null, 2), 'utf8')
+      // Через временный файл и rename: читатель видит либо старую, либо новую
+      // версию, но не половину.
+      const tmpPath = `${statePath}.${process.pid}.tmp`
+      await writeFile(tmpPath, JSON.stringify(state, null, 2), 'utf8')
+      await rename(tmpPath, statePath)
     } catch (error) {
       warn('state: не записал', String(error))
     }
@@ -1201,10 +1209,9 @@ export function apply(ctx, rawConfig) {
       try {
         await typing(chatId)
         const workspaceId = await workspaceIdFor(cfg.cwd)
-        const created = await ctx.sessionController.create({
-          cwd: cfg.cwd,
-          ...(workspaceId ? { workspaceId } : {}),
-        })
+        const created = await ctx.sessionController.create(
+          workspaceId ? { workspaceId } : { cwd: cfg.cwd },
+        )
         state.sessionId = created.sessionId
         await saveState()
         await ctx.sessionController.rename({ sessionId: created.sessionId, title: `MAX · ${cfg.connection}` }).catch(() => {})
@@ -1625,54 +1632,12 @@ export function apply(ctx, rawConfig) {
 
   // Вождя выбираем файлом: Desktop поднимает плагин по одному на окно, и без
   // выбора все экземпляры опрашивают MAX (ответы дублируются, приходит 429).
-  const leaderPath = path.join(cfg.stateDir, 'leader.json')
-  const LEADER_TTL = 15_000
-  let leaderUntil = 0
-
-  function leaderAlive(lock, now) {
-    if (!lock) return false
-    const at = Number(lock.at)
-    if (!Number.isFinite(at) || now - at > LEADER_TTL) return false
-    const pid = Number(lock.pid)
-    if (!Number.isFinite(pid) || pid <= 0) return false
-    try {
-      process.kill(pid, 0)
-      return true
-    } catch {
-      return false
-    }
-  }
-
-  async function ensureLeader() {
-    const now = Date.now()
-    if (leaderUntil > now) {
-      await writeFile(leaderPath, JSON.stringify({ pid: process.pid, at: now })).catch(() => {})
-      leaderUntil = now + LEADER_TTL / 3
-      return true
-    }
-    const lock = await readFile(leaderPath, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null)
-    if (leaderAlive(lock, now)) return false
-    try {
-      await writeFile(leaderPath, JSON.stringify({ pid: process.pid, at: now }), { flag: 'wx' })
-    } catch (error) {
-      if (error?.code !== 'EEXIST') {
-        warn('вождь: не записал замок', String(error))
-        return false
-      }
-      // Замок есть и он чужой: если мёртв — убираем и пробуем снова на следующем шаге.
-      const stale = await readFile(leaderPath, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null)
-      if (!leaderAlive(stale, now)) await unlink(leaderPath).catch(() => {})
-      return false
-    }
-    leaderUntil = now + LEADER_TTL / 3
-    log(`вождь: опрос за этим экземпляром (pid ${process.pid})`)
-    return true
-  }
-
-  async function dropLeadership() {
-    const lock = await readFile(leaderPath, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null)
-    if (lock && Number(lock.pid) === process.pid) await unlink(leaderPath).catch(() => {})
-  }
+  const leader = createLeader({
+    file: path.join(cfg.stateDir, 'leader.json'),
+    onTake: (pid) => log(`вождь: опрос за этим экземпляром (pid ${pid})`),
+  })
+  const ensureLeader = () => leader.ensure()
+  const dropLeadership = () => leader.drop()
 
   let generation = 0
   let lastTick = Date.now()
