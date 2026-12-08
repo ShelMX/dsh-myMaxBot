@@ -1440,8 +1440,7 @@ export function apply(ctx, rawConfig) {
         if (ackMid) {
           await call('edit_message', { message_id: ackMid, text: '⏹ Остановил текущий ход: обрабатываю форсированное сообщение.', format: 'markdown', attachments: '[]' }).catch(() => {})
         }
-        log('вложения: отобрано', delivered.files.length, 'отправлено', files.length)
-      lastPack.delete(sessionId)
+        lastPack.delete(sessionId)
         return
       }
       // Доставка считается после оседания событий: `present` часто приходит в следующем
@@ -1480,6 +1479,7 @@ export function apply(ctx, rawConfig) {
         seenHashes.add(key)
         return true
       })
+      log('вложения: отобрано', delivered.files.length, 'отправлено', files.length)
       if (files.length) {
         const packs = [files.slice(0, 10)]
         for (let index = 10; index < files.length; index += 10) packs.push(files.slice(index, index + 10))

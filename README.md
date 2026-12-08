@@ -106,3 +106,10 @@ node --test tests/maxbot.test.mjs     # 10 тестов: форматирова�
 ## Лицензия
 
 MIT.
+
+## Если бот падает на TLS: `curl: (60)`
+
+MAX подписан корнем **Russian Trusted Root CA** (Минцифры), которого нет в хранилище macOS.
+В обычной работе бот ходит в MAX через коннектор, и бандл собирает его `install.sh`; если вы
+зовёте MAX напрямую или проверяете доступ вручную — [docs/CA-RUSSIAN-ROOT.md](docs/CA-RUSSIAN-ROOT.md).
+

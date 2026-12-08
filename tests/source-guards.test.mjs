@@ -25,3 +25,13 @@ test('вложения скачиваются любым типом, а не т�
   assert.match(source, /pdftotext/)
   assert.equal(source.includes('вложения пока не разбираю'), false)
 })
+
+test('лог вложений не читает delivered до объявления', () => {
+  // Живой дефект 0.13.2: строку лога занесли в ветку форсированного хода, выше
+  // `const delivered = await collectDeliverables(...)`. Форсирование падало
+  // ReferenceError, и сообщение оставалось в очереди («уже не в очереди» в чате).
+  const decl = source.indexOf('const delivered = await collectDeliverables')
+  const use = source.indexOf("log('вложения: отобрано', delivered.files.length")
+  assert.ok(decl > 0 && use > 0, 'обе строки должны существовать')
+  assert.ok(decl < use, 'лог обязан идти после объявления delivered')
+})
