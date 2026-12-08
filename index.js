@@ -1623,6 +1623,57 @@ export function apply(ctx, rawConfig) {
     return true
   }
 
+  // Вождя выбираем файлом: Desktop поднимает плагин по одному на окно, и без
+  // выбора все экземпляры опрашивают MAX (ответы дублируются, приходит 429).
+  const leaderPath = path.join(cfg.stateDir, 'leader.json')
+  const LEADER_TTL = 15_000
+  let leaderUntil = 0
+
+  function leaderAlive(lock, now) {
+    if (!lock) return false
+    const at = Number(lock.at)
+    if (!Number.isFinite(at) || now - at > LEADER_TTL) return false
+    const pid = Number(lock.pid)
+    if (!Number.isFinite(pid) || pid <= 0) return false
+    try {
+      process.kill(pid, 0)
+      return true
+    } catch {
+      return false
+    }
+  }
+
+  async function ensureLeader() {
+    const now = Date.now()
+    if (leaderUntil > now) {
+      await writeFile(leaderPath, JSON.stringify({ pid: process.pid, at: now })).catch(() => {})
+      leaderUntil = now + LEADER_TTL / 3
+      return true
+    }
+    const lock = await readFile(leaderPath, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null)
+    if (leaderAlive(lock, now)) return false
+    try {
+      await writeFile(leaderPath, JSON.stringify({ pid: process.pid, at: now }), { flag: 'wx' })
+    } catch (error) {
+      if (error?.code !== 'EEXIST') {
+        warn('вождь: не записал замок', String(error))
+        return false
+      }
+      // Замок есть и он чужой: если мёртв — убираем и пробуем снова на следующем шаге.
+      const stale = await readFile(leaderPath, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null)
+      if (!leaderAlive(stale, now)) await unlink(leaderPath).catch(() => {})
+      return false
+    }
+    leaderUntil = now + LEADER_TTL / 3
+    log(`вождь: опрос за этим экземпляром (pid ${process.pid})`)
+    return true
+  }
+
+  async function dropLeadership() {
+    const lock = await readFile(leaderPath, 'utf8').then((raw) => JSON.parse(raw)).catch(() => null)
+    if (lock && Number(lock.pid) === process.pid) await unlink(leaderPath).catch(() => {})
+  }
+
   let generation = 0
   let lastTick = Date.now()
   let rpcSeq = 0
@@ -1638,6 +1689,12 @@ export function apply(ctx, rawConfig) {
     log(`старт: соединение ${cfg.connection}, тред ${state.sessionId || 'создастся при первом сообщении'}`)
     while (running && generation === myGeneration) {
       lastTick = Date.now()
+      if (!(await ensureLeader())) {
+        // Не вождь: молчим, но следим за замком — вождь мог закрыть окно.
+        await new Promise(resolve => { wake = resolve; setTimeout(resolve, 5_000) })
+        wake = null
+        continue
+      }
       try {
         const result = await call('get_updates', {
           timeout: cfg.pollTimeout,
@@ -1675,6 +1732,7 @@ export function apply(ctx, rawConfig) {
         wake = null
       }
     }
+    await dropLeadership()
     log('остановлен')
   }
 
@@ -1705,6 +1763,7 @@ export function apply(ctx, rawConfig) {
       running = false
       clearInterval(watchdog)
       wake?.()
+      void dropLeadership()
     }
   })
 

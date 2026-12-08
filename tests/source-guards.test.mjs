@@ -65,3 +65,15 @@ test('заявка опознаёт событие по mid: update_id у MAX н
   assert.match(source, /message\?\.id \?\? update\?\.callback\?\.callback_id/)
   assert.match(source, /update\?\.update_type, update\?\.timestamp/)
 })
+
+test('опрос ведёт один вождь, остальные ждут', () => {
+  // Desktop поднимает плагин на каждое окно: без вождя N экземпляров опрашивали
+  // MAX, ответы дублировались, приходил 429. Замок — файл с pid и отметкой.
+  assert.match(source, /async function ensureLeader/)
+  const gate = source.indexOf('if (!(await ensureLeader()))')
+  const poll = source.indexOf("await call('get_updates'", gate)
+  assert.ok(gate > 0 && poll > gate, 'проверка вождя обязана идти до опроса')
+  assert.match(source, /LEADER_TTL = 15_000/)
+  assert.match(source, /process\.kill\(pid, 0\)/, 'мёртвый pid освобождает замок')
+  assert.match(source, /await dropLeadership\(\)/, 'выход отдаёт замок')
+})
