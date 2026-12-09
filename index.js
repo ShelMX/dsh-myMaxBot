@@ -1357,7 +1357,33 @@ export function apply(ctx, rawConfig) {
   // Активные ходы: по ним работают кнопки «форсировать» и «удалить» под статусом.
   const activeTurns = new Map()
 
-  async function handleText(chatId, userId, name, text, replyTo, delivery) {
+  /**
+   * Итог решения по кнопке заменяет само сообщение с кнопками (0.13.12):
+   * пустой `attachments: '[]'` снимает клавиатуру, второго «пузыря» в чате нет.
+   * Нет mid (команда набрана текстом или апдейт без сообщения) — прежний send,
+   * чтобы итог не потерялся; правка не удалась (сообщение уже удалено/старое) —
+   * один WARN, второго сообщения не шлём.
+   */
+  async function replaceButtonMessage(chatId, buttonMid, text) {
+    const clean = String(text ?? '').trim()
+    if (!clean) return
+    if (!buttonMid) {
+      await send(chatId, clean).catch(() => {})
+      return
+    }
+    try {
+      await call('edit_message', {
+        message_id: buttonMid,
+        text: clean,
+        format: 'markdown',
+        attachments: '[]',
+      })
+    } catch (error) {
+      warn('кнопки: сообщение не заменил', String(error).slice(0, 200))
+    }
+  }
+
+  async function handleText(chatId, userId, name, text, replyTo, delivery, buttonMid = '') {
     if (!cfg.allowed.includes(String(userId))) {
       if (!denied.has(String(userId))) {
         denied.add(String(userId))
@@ -1371,7 +1397,7 @@ export function apply(ctx, rawConfig) {
       const [, action, id] = approvalAsk
       const pending = pendingApprovals.get(id)
       if (!pending) {
-        await send(chatId, 'Этот запрос уже неактуален.').catch(() => {})
+        await replaceButtonMessage(chatId, buttonMid, '⚠️ Этот запрос уже неактуален')
         return
       }
       pendingApprovals.delete(id)
@@ -1384,7 +1410,7 @@ export function apply(ctx, rawConfig) {
         } catch (error) {
           warn('согласование: не отклонил', String(error))
         }
-        await send(chatId, `Отменено: ${pending.op}.`).catch(() => {})
+        await replaceButtonMessage(chatId, buttonMid, `⏹ Отменено: ${pending.op}`)
         return
       }
       // Сначала решение в коннекторе, и только при ok:true — сама операция:
@@ -1393,16 +1419,16 @@ export function apply(ctx, rawConfig) {
         await decideApproval(id, 'approve')
       } catch (error) {
         warn('согласование: не подтвердил', String(error))
-        await send(chatId, `Не удалось подтвердить: ${String(error?.message ?? error).slice(0, 200)}`).catch(() => {})
+        await replaceButtonMessage(chatId, buttonMid, `⚠️ Не удалось подтвердить: ${String(error?.message ?? error).slice(0, 200)}`)
         return
       }
       try {
         await typing(chatId)
-        const result = await call(pending.op, pending.params, id)
-        await send(chatId, `Выполнено: ${pending.op}. ${String(result?.text ?? '').slice(0, 200)}`.trim())
+        await call(pending.op, pending.params, id)
+        await replaceButtonMessage(chatId, buttonMid, `✅ Удалено: ${pending.op}`)
       } catch (error) {
         warn('согласование: не выполнил', String(error))
-        await send(chatId, `Не вышло: ${String(error?.message ?? error).slice(0, 200)}`).catch(() => {})
+        await replaceButtonMessage(chatId, buttonMid, `⚠️ Не вышло: ${String(error?.message ?? error).slice(0, 200)}`)
       }
       return
     }
@@ -1842,6 +1868,10 @@ export function apply(ctx, rawConfig) {
       const chatId = String(callback?.message?.recipient?.chat_id ?? state.chatId ?? '')
       if (!chatId) return
       state.chatId = chatId
+      // 0.13.12: у апдейта есть само сообщение с кнопкой — его mid и правим
+      // итогом, чтобы кнопки не оставались «мёртвыми». В живом апдейте mid лежит
+      // в `update.message.body.mid` (и дублируется в `callback.message`).
+      const buttonMid = String(update?.message?.body?.mid ?? callback?.message?.body?.mid ?? '')
       // 0.13.11: в коннектор уходит только настоящий строковый id. Раньше любой
       // `callback_id` приводился к строке; пустой/нестроковый давал вызов без
       // валидного id (живой WARN «Missing required parameter: callback_id»).
@@ -1856,7 +1886,7 @@ export function apply(ctx, rawConfig) {
         callbackIdWarned = true
         warn(`callback: пустой callback_id — answer_callback не отправляю (${typeof rawCallbackId})`)
       }
-      await handleText(chatId, callback?.user?.user_id ?? '', callback?.user?.name, String(callback?.payload ?? ''), undefined, delivery)
+      await handleText(chatId, callback?.user?.user_id ?? '', callback?.user?.name, String(callback?.payload ?? ''), undefined, delivery, buttonMid)
       await finishDelivery(delivery)
     }
   }

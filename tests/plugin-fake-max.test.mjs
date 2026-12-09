@@ -315,11 +315,11 @@ test('approve: POST /approvals/<id> с телом и токеном, затем 
     const asked = await tool.execute({ message_id: 'mid.victim' })
     assert.match(String(asked?.text ?? ''), /запрошено подтверждение/)
 
-    server.enqueue(callbackUpdate(`approve:${APPROVAL_ID}`, 'cb-approve-1'))
-    await waitUntil(() => server.stats.sentTexts.some((text) => /Выполнено: delete_message|Не вышло:/.test(String(text))), 15_000)
+    server.enqueue({ ...callbackUpdate(`approve:${APPROVAL_ID}`, 'cb-approve-1'), message: { recipient: { chat_id: '777' }, body: { mid: 'ack.1' } } })
+    await waitUntil(() => server.stats.edits.some((edit) => String(edit.text).includes('Удалено: delete_message')), 15_000)
     assert.ok(
-      server.stats.sentTexts.some((text) => String(text).includes('Выполнено: delete_message')),
-      `в чат ушло «Выполнено»: ${JSON.stringify(server.stats.sentTexts)}`,
+      server.stats.edits.some((edit) => String(edit.text).includes('Удалено: delete_message')),
+      `итог ушёл правкой: ${JSON.stringify(server.stats.edits)}`,
     )
 
     assert.deepEqual(server.stats.approvals, [
@@ -338,8 +338,8 @@ test('deny: POST /approvals/<id> с decision=deny, «Отменено», пов�
     const tool = fake.tools.find((item) => item.name === 'max_delete')
     await tool.execute({ message_id: 'mid.victim' })
 
-    server.enqueue(callbackUpdate(`deny:${APPROVAL_ID}`, 'cb-deny-1'))
-    await waitUntil(() => server.stats.sentTexts.some((text) => String(text).includes('Отменено: delete_message')), 15_000)
+    server.enqueue({ ...callbackUpdate(`deny:${APPROVAL_ID}`, 'cb-deny-1'), message: { recipient: { chat_id: '777' }, body: { mid: 'ack.1' } } })
+    await waitUntil(() => server.stats.edits.some((edit) => String(edit.text).includes('Отменено: delete_message')), 15_000)
 
     assert.deepEqual(server.stats.approvals, [
       { id: APPROVAL_ID, decision: 'deny', via: 'max-bot', token: 'test-token' },
@@ -356,14 +356,14 @@ test('approve: коннектор ответил 500/404 — ошибка вла
       const tool = fake.tools.find((item) => item.name === 'max_delete')
       await tool.execute({ message_id: 'mid.victim' })
 
-      server.enqueue(callbackUpdate(`approve:${APPROVAL_ID}`, `cb-err-${status}`))
+      server.enqueue({ ...callbackUpdate(`approve:${APPROVAL_ID}`, `cb-err-${status}`), message: { recipient: { chat_id: '777' }, body: { mid: 'ack.1' } } })
       await waitUntil(
-        () => server.stats.sentTexts.some((text) => /Не удалось подтвердить|Не вышло:/.test(String(text))),
+        () => server.stats.edits.some((edit) => /Не удалось подтвердить|Не вышло:/.test(String(edit.text))),
         15_000,
       )
       assert.ok(
-        server.stats.sentTexts.some((text) => String(text).includes('Не удалось подтвердить')),
-        `${status}: ошибка владельцу: ${JSON.stringify(server.stats.sentTexts)}`,
+        server.stats.edits.some((edit) => String(edit.text).includes('Не удалось подтвердить')),
+        `${status}: ошибка владельцу правкой: ${JSON.stringify(server.stats.edits)}`,
       )
 
       assert.deepEqual(server.stats.deleteCalls.map((call) => call.approval), [null], `${status}: операции без подтверждения нет`)
@@ -391,5 +391,80 @@ test('пустой callback_id: answer_callback не уходит, один WARN
     server.enqueue(callbackUpdate('/dismiss', 'cb-ok'))
     await waitUntil(() => server.stats.answerCallbacks.length === 1, 10_000)
     assert.deepEqual(server.stats.answerCallbacks[0], { callback_id: 'cb-ok', notification: 'Принято' })
+  })
+})
+
+
+test('approve: сообщение с кнопками заменяется итогом, отдельного send нет', { timeout: 30_000 }, async () => {
+  await withPlugin(async ({ server, fake }) => {
+    server.requireApproval('delete_message', APPROVAL_ID)
+    const tool = fake.tools.find((item) => item.name === 'max_delete')
+    await tool.execute({ message_id: 'mid.victim' })
+    // Кнопочное сообщение бота: fake отдал ему mid `ack.1`.
+    assert.equal(server.stats.sentTexts.length, 1)
+
+    server.enqueue({
+      ...callbackUpdate(`approve:${APPROVAL_ID}`, 'cb-buttons-1'),
+      message: { recipient: { chat_id: '777' }, body: { mid: 'ack.1' } },
+    })
+    await waitUntil(() => server.stats.edits.some((edit) => String(edit.text).includes('Удалено: delete_message')), 15_000)
+
+    const edit = server.stats.edits.find((item) => String(item.text).includes('Удалено: delete_message'))
+    assert.equal(edit.message_id, 'ack.1', 'правится именно кнопочное сообщение')
+    assert.equal(edit.attachments, '[]', 'пустой attachments снимает клавиатуру')
+    assert.equal(server.stats.sentTexts.length, 1, 'никакого отдельного send с итогом')
+    assert.ok(!server.stats.sentTexts.some((text) => String(text).includes('Удалено')))
+  })
+})
+
+test('deny: сообщение с кнопками заменяется «Отменено», отдельного send нет', { timeout: 30_000 }, async () => {
+  await withPlugin(async ({ server, fake }) => {
+    server.requireApproval('delete_message', APPROVAL_ID)
+    const tool = fake.tools.find((item) => item.name === 'max_delete')
+    await tool.execute({ message_id: 'mid.victim' })
+
+    server.enqueue({
+      ...callbackUpdate(`deny:${APPROVAL_ID}`, 'cb-buttons-2'),
+      message: { recipient: { chat_id: '777' }, body: { mid: 'ack.1' } },
+    })
+    await waitUntil(() => server.stats.edits.some((edit) => String(edit.text).includes('Отменено: delete_message')), 15_000)
+
+    const edit = server.stats.edits.find((item) => String(item.text).includes('Отменено: delete_message'))
+    assert.equal(edit.message_id, 'ack.1')
+    assert.equal(edit.attachments, '[]')
+    assert.equal(server.stats.sentTexts.length, 1, 'никакого отдельного send')
+    assert.deepEqual(server.stats.deleteCalls.map((call) => call.approval), [null], 'операция не выполнялась')
+  })
+})
+
+test('неизвестный id: кнопочное сообщение заменяется «неактуален», send нет', { timeout: 30_000 }, async () => {
+  await withPlugin(async ({ server }) => {
+    server.enqueue({
+      ...callbackUpdate('approve:00000000-0000-0000-0000-000000000000', 'cb-buttons-3'),
+      message: { recipient: { chat_id: '777' }, body: { mid: 'ack.stale' } },
+    })
+    await waitUntil(() => server.stats.edits.some((edit) => String(edit.text).includes('неактуален')), 15_000)
+    const edit = server.stats.edits.find((item) => String(item.text).includes('неактуален'))
+    assert.equal(edit.message_id, 'ack.stale')
+    assert.equal(edit.attachments, '[]')
+    assert.deepEqual(server.stats.sentTexts, [], 'никакого отдельного send')
+    assert.deepEqual(server.stats.approvals, [], 'решение в коннектор не уходило')
+  })
+})
+
+test('edit_message упал: WARN, без нового сообщения и без падения', { timeout: 30_000 }, async () => {
+  await withPlugin(async ({ server, dir }) => {
+    server.failOp('edit_message', { status: 200, body: { ok: false, error: 'message not found' } })
+    server.enqueue({
+      ...callbackUpdate('approve:00000000-0000-0000-0000-000000000000', 'cb-buttons-4'),
+      message: { recipient: { chat_id: '777' }, body: { mid: 'ack.gone' } },
+    })
+    await waitUntil(async () => {
+      const log = await readFile(path.join(dir, 'bot.log'), 'utf8').catch(() => '')
+      return log.includes('кнопки: сообщение не заменил')
+    }, 15_000)
+    assert.deepEqual(server.stats.sentTexts, [], 'второго сообщения нет')
+    const log = await readFile(path.join(dir, 'bot.log'), 'utf8')
+    assert.match(log, /WARN кнопки: сообщение не заменил/)
   })
 })

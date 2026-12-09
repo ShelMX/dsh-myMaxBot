@@ -29,6 +29,8 @@ export async function startFakeMax() {
   }
   // Ответ на POST /approvals/<id> можно подменить (тесты ошибок коннектора).
   let approvalResponse = null
+  // Отказ операции целиком: op → { status, body } (тесты «edit_message упал»).
+  const opFailures = new Map()
   // Операции, которые коннектор объявляет irreversible: без `approval` он
   // создаёт согласование и отвечает approval_required (как живой conn-api).
   // Повтор с `approval` проходит только после решения `/approvals/<id>` —
@@ -110,6 +112,13 @@ export async function startFakeMax() {
         stats.invocations.push({ op, params, approval: body.approval ?? null, origin: body.origin ?? null, token })
       }
       if (op === 'answer_callback') stats.answerCallbacks.push({ ...params })
+      if (opFailures.has(op) && op !== 'get_updates') {
+        const failure = opFailures.get(op)
+        const text = JSON.stringify(failure.body ?? { ok: false, error: `fake ${op} failed` })
+        response.writeHead(failure.status ?? 200, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
+        response.end(text)
+        return
+      }
       if (op === 'get_updates') {
         stats.polls += 1
         const from = Number.isFinite(Number(params.marker)) ? Number(params.marker) : null
@@ -139,7 +148,12 @@ export async function startFakeMax() {
       }
       if (op === 'edit_message') {
         stats.edited += 1
-        stats.edits.push({ mid: params.mid ?? null, text: String(params.text ?? '') })
+        stats.edits.push({
+          mid: params.message_id ?? params.mid ?? null,
+          message_id: params.message_id ?? null,
+          text: String(params.text ?? ''),
+          attachments: params.attachments ?? null,
+        })
         sendJson(response, { ok: true, payload: {} })
         return
       }
@@ -203,6 +217,8 @@ export async function startFakeMax() {
     setApprovalResponse(fn) { approvalResponse = fn },
     /** Объявить операцию irreversible: без approval — approval_required с этим id. */
     requireApproval(op, id) { approvalGates.set(op, id) },
+    /** Отказ операции: op → { status?, body? } (тело `{ok:false,error}` по умолчанию). */
+    failOp(op, failure = {}) { opFailures.set(op, failure) },
     async close() {
       closed = true
       server.closeAllConnections?.()
