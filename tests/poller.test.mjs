@@ -223,12 +223,19 @@ test('два экземпляра в одном процессе: опрашив
     const doneB = pollerB.start()
     await waitUntil(() => transportA.calls.length + transportB.calls.length > 0)
     await sleep(300)
+    // Снимаем счётчики до stop(): при остановке вождь отдаёт замок, и второй
+    // экземпляр успевает сделать свой опрос — это уже не «лишний вождь».
+    const callsA = transportA.calls.length
+    const callsB = transportB.calls.length
     await pollerA.stop()
     await pollerB.stop()
     await doneA
     await doneB
-    assert.equal(transportA.calls.length > 0, true)
-    assert.equal(transportB.calls.length, 0)
+    assert.equal(
+      (callsA > 0) !== (callsB > 0),
+      true,
+      `опрос ведёт ровно один экземпляр; какой именно — гонка замка (A=${callsA}, B=${callsB})`,
+    )
   } finally {
     await rm(ctx.dir, { recursive: true, force: true })
   }

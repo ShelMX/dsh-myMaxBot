@@ -23,6 +23,11 @@ jobs:
             echo "::error::нет тега v$version — создайте тег и запушьте его вместе с версией"
             exit 1
           fi
+          if ! test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/v$version^{commit}")"; then
+            echo "::error::тег v$version указывает не на текущий HEAD — перенесите тег на коммит с этой версией"
+            exit 1
+          fi
+          echo "тег v$version указывает на HEAD"
       - name: README знает текущую версию
         run: |
           version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")

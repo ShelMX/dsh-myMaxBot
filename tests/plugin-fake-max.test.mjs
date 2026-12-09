@@ -148,3 +148,50 @@ test('плагин против fake-MAX: одно сообщение, одна 
     await rm(dir, { recursive: true, force: true })
   }
 })
+
+// Свежая машина: каталога ~/.dsh/sessions ещё нет. Это не повод молчать —
+// раньше чтение ленты падало ENOENT и владелец получал «Агент недоступен».
+test('нет каталога ~/.dsh/sessions — бот всё равно отвечает', { timeout: 30_000 }, async () => {
+  const server = await startFakeMax()
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'maxbot-nohome-'))
+  const home = await mkdtemp(path.join(os.tmpdir(), 'maxbot-home-'))
+  await writeFile(path.join(dir, 'token'), 'test-token\n')
+  server.enqueue({
+    update_type: 'message_created',
+    timestamp: 1,
+    message: {
+      body: { mid: 'mid.nohome', text: 'привет' },
+      recipient: { chat_id: '778' },
+      sender: { user_id: '6049403', name: 'Владелец' },
+    },
+  })
+  const fake = fakeCtx()
+  const homeBefore = process.env.HOME
+  process.env.HOME = home
+  try {
+    apply(fake.ctx, {
+      stateDir: dir,
+      tokenFile: path.join(dir, 'token'),
+      apiUrl: server.url,
+      connection: 'test',
+      cwd: dir,
+      allowed: '6049403',
+      pollTimeout: 2,
+      mcpUrl: 'http://127.0.0.1:9/mcp',
+      mcpTimeoutMs: 1000,
+    })
+    await waitUntil(() => server.stats.edits.some((edit) => String(edit.text).includes('ответ агента')), 20_000)
+    assert.ok(
+      !server.stats.sentTexts.some((text) => text.includes('Агент недоступен')),
+      `не должно быть «Агент недоступен»: ${JSON.stringify(server.stats.sentTexts)}`,
+    )
+  } finally {
+    if (homeBefore === undefined) delete process.env.HOME
+    else process.env.HOME = homeBefore
+    await fake.cleanup()
+    await sleep(400)
+    await server.close()
+    await rm(dir, { recursive: true, force: true })
+    await rm(home, { recursive: true, force: true })
+  }
+})

@@ -1098,7 +1098,17 @@ export function apply(ctx, rawConfig) {
     if (!file || !fs.existsSync(file)) {
       const root = path.join(os.homedir(), '.dsh', 'sessions')
       file = ''
-      for (const project of fs.readdirSync(root)) {
+      // На свежей машине каталога сессий ещё нет: это не повод не отвечать.
+      let projects = []
+      try {
+        projects = fs.readdirSync(root)
+      } catch (error) {
+        // ENOENT — «ленты ещё нет»; остальное (EACCES, EMFILE) — сбой, но без него
+        // карточки ответа молча пропали бы, поэтому оставляем след в логе.
+        if (error?.code !== 'ENOENT') warn('лента сессии: каталог не прочитал', String(error).slice(0, 120))
+        return []
+      }
+      for (const project of projects) {
         const candidate = path.join(root, project, sessionId, 'session.v4.jsonl.zstd')
         if (fs.existsSync(candidate)) { file = candidate; break }
       }
