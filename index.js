@@ -20,16 +20,28 @@
  * переживает отсутствие каталогов и пустые строки.
  */
 
-import { readFile, writeFile, mkdir, readdir, stat, unlink, rename } from 'node:fs/promises'
+import { readFile, writeFile, mkdir } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
 import os from 'node:os'
-import { createLeader } from './lib/leader.mjs'
-import { claimEvent, eventKey } from './lib/claim.mjs'
 import path from 'node:path'
 import fs from 'node:fs'
 import zlib from 'node:zlib'
 import crypto from 'node:crypto'
+import { createJournal } from './lib/journal.mjs'
+import { createLease } from './lib/lease.mjs'
+import { createPoller } from './lib/poller.mjs'
+import { advanceMarker, createStateStore } from './lib/state.mjs'
+import { createTrace } from './lib/trace.mjs'
+
+/** Версия плагина: одна на package.json, README и стартовую строку лога. */
+const VERSION = (() => {
+  try {
+    return JSON.parse(fs.readFileSync(new URL('./package.json', import.meta.url), 'utf8')).version ?? '0.0.0'
+  } catch {
+    return '0.0.0'
+  }
+})()
 
 export const name = 'max-bot'
 export const inject = ['sessionController', 'tools', 'systemPrompt']
@@ -563,6 +575,11 @@ export function apply(ctx, rawConfig) {
     writeLog('WARN', message, extra)
     ctx.logger?.warn?.(`[max-bot] ${message}`, extra ?? '')
   }
+  /** Политика, которая не даёт боту работать (нет записи замка/журнала): уровень ERROR. */
+  const fail = (message, extra) => {
+    writeLog('ERROR', message, extra)
+    ctx.logger?.error?.(`[max-bot] ${message}`, extra ?? '')
+  }
 
   const statePath = path.join(cfg.stateDir, 'state.json')
 
@@ -578,40 +595,60 @@ export function apply(ctx, rawConfig) {
     timer.unref?.()
     return { signal: controller.signal, done: () => clearTimeout(timer) }
   }
+  /**
+   * Один сигнал для fetch: внешний (сторож опроса) плюс жёсткий дедлайн.
+   * Без дедлайна зависший коннектор держал бы цикл вечно — таймер сторожа
+   * зовёт abort, но сам fetch должен уметь его принять.
+   */
+  function withDeadline(signal, timeoutMs) {
+    const deadline = AbortSignal.timeout(Math.max(1_000, timeoutMs))
+    return signal ? AbortSignal.any([signal, deadline]) : deadline
+  }
   const denied = new Set()
   /** Запросы согласования: id → { op, params }, ожидающие «Подтвердить» в MAX. */
   const pendingApprovals = new Map()
-  let state = { marker: null, sessionId: cfg.sessionId || '', chatId: '' }
-  let running = true
-  let wake = null
+  let state = { marker: null, sessionId: cfg.sessionId || '', chatId: '', model: '', commandsRev: '', bound: {} }
+  /** Признак вождя: state.json пишет только он, квитанции и маркер — тоже. */
+  let leaderHeld = false
+
+  const lease = createLease({
+    file: path.join(cfg.stateDir, 'leader.json'),
+    // Замок отдаёт объект {pid, boot, startedAt, ...}: в лог — числа, а не
+    // `[object Object]` (эта строка — доказательство единственного вождя).
+    onTake: (info) => log(`вождь: опрос за этим экземпляром (pid ${info.pid}, boot ${info.boot ?? lease.boot})`),
+    onLost: (info) => warn(`замок потерян (${info?.reason ?? info}) — опрос остановлен до следующего круга`),
+  })
+  const journal = createJournal({ dir: path.join(cfg.stateDir, 'journal') })
+  // MAXBOT_TRACE=1 → журнал трассы рядом с состоянием (в живом профиле это
+  // ~/.dsh/maxbot/trace.jsonl; тесты дают свой stateDir и живую папку не трогают).
+  const trace = createTrace({
+    file: path.join(cfg.stateDir, 'trace.jsonl'),
+    enabled: process.env.MAXBOT_TRACE === '1',
+    boot: lease.boot,
+  })
+  const stateStore = createStateStore({
+    file: statePath,
+    isLeader: () => leaderHeld,
+    onError: (error) => warn('state: не записал', String(error)),
+  })
 
   async function loadState() {
-    try {
-      const raw = await readFile(statePath, 'utf8')
-      // Два экземпляра писали файл одновременно: хвост мог остаться от прошлой
-      // записи. Берём первый цельный объект, а не падаем на всём файле.
-      const parsed = JSON.parse(raw.slice(0, raw.lastIndexOf('}') + 1))
-      state = {
-        marker: Number.isFinite(parsed?.marker) ? parsed.marker : null,
-        sessionId: typeof parsed?.sessionId === 'string' && parsed.sessionId ? parsed.sessionId : (cfg.sessionId || ''),
-        chatId: typeof parsed?.chatId === 'string' ? parsed.chatId : '',
-      }
-    } catch (error) {
-      if (error?.code !== 'ENOENT') warn('state: не прочитал', String(error))
-    }
+    const loaded = await stateStore.load()
+    if (!loaded) return
+    if (Number.isFinite(loaded.marker)) state.marker = loaded.marker
+    if (typeof loaded.sessionId === 'string' && loaded.sessionId) state.sessionId = loaded.sessionId
+    if (typeof loaded.chatId === 'string' && loaded.chatId) state.chatId = loaded.chatId
+    if (typeof loaded.model === 'string') state.model = loaded.model
+    if (typeof loaded.commandsRev === 'string') state.commandsRev = loaded.commandsRev
+    if (loaded.bound && typeof loaded.bound === 'object') state.bound = { ...(state.bound ?? {}), ...loaded.bound }
   }
 
+  /**
+   * Слияние с тем, что уже на диске (чужие поля не теряются), запись только
+   * вождём и только через tmp+rename — внутри stateStore.
+   */
   async function saveState() {
-    try {
-      await mkdir(cfg.stateDir, { recursive: true })
-      // Через временный файл и rename: читатель видит либо старую, либо новую
-      // версию, но не половину.
-      const tmpPath = `${statePath}.${process.pid}.tmp`
-      await writeFile(tmpPath, JSON.stringify(state, null, 2), 'utf8')
-      await rename(tmpPath, statePath)
-    } catch (error) {
-      warn('state: не записал', String(error))
-    }
+    return stateStore.save({ ...state })
   }
 
   /** Один вызов реестра: секрет остаётся на стороне коннектора. */
@@ -620,7 +657,7 @@ export function apply(ctx, rawConfig) {
    * MCP — это тот же «тупой» коннектор, но один вход; пока он жив, плагин и
    * агент пользуются одними методами. Каждый вызов пишется в mcp.log.
    */
-  async function call(op, params = {}, approval) {
+  async function call(op, params = {}, approval, options = {}) {
     const started = Date.now()
     const tool = MCP_TOOLS[op]
     // Отправку в чат MCP-клиенту не показываем (CONN_MCP_HIDE на сервере): доставкой
@@ -635,7 +672,7 @@ export function apply(ctx, rawConfig) {
         }
         // Долгий опрос не режем клиентским таймаутом: сервер держит его до pollTimeout.
         const timeoutMs = op === 'get_updates' ? cfg.pollTimeout * 1000 + 15_000 : cfg.mcpTimeoutMs
-        const result = await mcpCall(tool, args, timeoutMs)
+        const result = await mcpCall(tool, args, timeoutMs, options.signal)
         if (result?.ok === false) throw Object.assign(new Error(`mcp ${op}: ${String(result.text ?? '').slice(0, 160)}`), { payload: result })
         mcpFails = 0
         logCall(op, 'mcp', true, Date.now() - started)
@@ -650,6 +687,9 @@ export function apply(ctx, rawConfig) {
       }
     }
     const token = (await readFile(cfg.tokenFile, 'utf8')).trim()
+    // Долгий опрос получает ровно тот же бюджет, что и MCP-путь; остальные
+    // вызовы — с запасом, но не бесконечно.
+    const deadlineMs = op === 'get_updates' ? cfg.pollTimeout * 1000 + 15_000 : Math.max(30_000, cfg.mcpTimeoutMs)
     const response = await fetch(`${cfg.apiUrl}/invoke`, {
       method: 'POST',
       headers: { 'x-conn-token': token, 'content-type': 'application/json' },
@@ -660,6 +700,7 @@ export function apply(ctx, rawConfig) {
         origin: 'max',
         ...(approval ? { approval } : {}),
       }),
+      signal: withDeadline(options.signal, deadlineMs),
     })
     const body = await response.json().catch(() => ({}))
     logCall(op, 'direct', response.ok && body?.ok !== false, Date.now() - started,
@@ -674,12 +715,12 @@ export function apply(ctx, rawConfig) {
 
   /** Отправить одно сообщение и вернуть его mid (нужно, чтобы потом заменить текст ответом). */
   /** JSON-RPC к MCP-серверу коннектора. Возвращает распакованный результат операции. */
-  async function mcpCall(tool, args, timeoutMs = cfg.mcpTimeoutMs) {
+  async function mcpCall(tool, args, timeoutMs = cfg.mcpTimeoutMs, signal) {
     const response = await fetch(cfg.mcpUrl, {
       method: 'POST',
       headers: { 'content-type': 'application/json', accept: 'application/json' },
       body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcSeq, method: 'tools/call', params: { name: tool, arguments: args } }),
-      signal: AbortSignal.timeout(timeoutMs),
+      signal: withDeadline(signal, timeoutMs),
     })
     const payload = await response.json().catch(() => ({}))
     if (!response.ok) throw new Error(`mcp HTTP ${response.status}`)
@@ -1141,7 +1182,7 @@ export function apply(ctx, rawConfig) {
   // Активные ходы: по ним работают кнопки «форсировать» и «удалить» под статусом.
   const activeTurns = new Map()
 
-  async function handleText(chatId, userId, name, text, replyTo) {
+  async function handleText(chatId, userId, name, text, replyTo, delivery) {
     if (!cfg.allowed.includes(String(userId))) {
       if (!denied.has(String(userId))) {
         denied.add(String(userId))
@@ -1281,7 +1322,7 @@ export function apply(ctx, rawConfig) {
       })
       return
     }
-    enqueueTurn(chatId, command.text, replyTo)
+    enqueueTurn(chatId, command.text, replyTo, delivery)
   }
 
   // ---------------------------------------------------------------------------
@@ -1291,11 +1332,14 @@ export function apply(ctx, rawConfig) {
   let turnSeq = 0
   const chatQueues = new Map() // chatId -> { items: [], busy: false }
 
-  function enqueueTurn(chatId, promptText, replyTo) {
+  function enqueueTurn(chatId, promptText, replyTo, delivery) {
     const key = String(chatId)
     const queue = chatQueues.get(key) ?? { items: [], busy: false }
     chatQueues.set(key, queue)
-    const item = { id: `t${++turnSeq}`, chatId: key, text: promptText, replyTo, ackMid: '', forced: false, cancelled: false, running: false }
+    const item = { id: `t${++turnSeq}`, mid: delivery?.mid ?? '', chatId: key, text: promptText, replyTo, ackMid: '', forced: false, cancelled: false, running: false }
+    // Ход поставлен в очередь: handleUpdate не должен считать сообщение
+    // обработанным сразу после возврата — ответ придёт из runTurn.
+    delivery?.markEnqueued?.()
     queue.items.push(item)
     // Квитанцию ставим сразу и отдельную на каждое сообщение: она принадлежит ему, а не чату.
     const waiting = queue.busy || queue.items.length > 1
@@ -1306,7 +1350,20 @@ export function apply(ctx, rawConfig) {
     sendOnce(chatId, waiting ? `⏳ в очереди · ${queue.items.length}` : '⏳ принял', {
       ...(replyTo ? { reply_to: replyTo } : {}),
       ...(waiting ? { attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons } }]) } : {}),
-    }).then((mid) => { item.ackMid = mid }).catch(error => warn('квитанция: не отправил', String(error)))
+    }).then(async (mid) => {
+      item.ackMid = mid
+      // Заявка стала квитанцией: фиксируем ack и thread до начала хода.
+      if (item.mid) {
+        try {
+          await journal.stage(item.mid, 'ack', { ackMid: mid })
+          trace.write('ack.sent', { mid: item.mid, ackMid: mid })
+          await journal.stage(item.mid, 'thread', { ackMid: mid })
+          trace.write('thread.ok', { mid: item.mid, ackMid: mid })
+        } catch (error) {
+          warn('journal: квитанция не записана', String(error))
+        }
+      }
+    }).catch(error => warn('квитанция: не отправил', String(error)))
       .finally(() => pumpQueue(key))
   }
 
@@ -1396,6 +1453,9 @@ export function apply(ctx, rawConfig) {
     let stage = 'разбираю сообщение'
     let liveSession = ''
     let live = ''
+    let answer = ''
+    /** Итог хода: answered пишется только после доставки, failed — по любой ошибке. */
+    const outcome = { ok: false, reason: '' }
     const elapsed = () => {
       const total = Math.floor((Date.now() - startedAt) / 1000)
       return `${Math.floor(total / 60)}:${String(total % 60).padStart(2, '0')}`
@@ -1420,6 +1480,7 @@ export function apply(ctx, rawConfig) {
       try {
         sessionId = await ensureSession()
       } catch (error) {
+        outcome.reason = 'session'
         warn('тред: не создал сессию', String(error))
         const text = `Агент недоступен: не удалось открыть тред (${String(error?.message ?? error).slice(0, 120)}).`
         await send(chatId, text, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
@@ -1438,11 +1499,12 @@ export function apply(ctx, rawConfig) {
       }
       // Доставка — только когда агент ЗАВЕРШИЛ ход. Живая отправка на каждый `present`
       // выносила в чат промежуточные картинки, которые потом переделывались.
-      let answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
+      answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
       const queueNow = chatQueues.get(String(chatId))
       const stoppedForForce = queueNow?.forceTarget && queueNow.forceTarget !== item.id
       stopStatus()
       if (stoppedForForce) {
+        outcome.reason = 'force-stopped'
         // Этот ход прервали ради форсированного сообщения: не выдаём его «пустой» ответ за результат.
         if (queueNow) queueNow.forceTarget = null
         if (ackMid) {
@@ -1512,7 +1574,9 @@ export function apply(ctx, rawConfig) {
       for (const part of delivered.text ? [] : rest) {
         await call('send_message', { chat_id: String(chatId), text: monospacePaths(part), format: 'markdown' })
       }
+      outcome.ok = true
     } catch (error) {
+      outcome.reason = String(error?.message ?? error).slice(0, 300)
       warn('агент: ошибка хода', String(error))
       await send(chatId, `Агент недоступен: ${String(error?.message ?? error).slice(0, 200)}`, replyTo ? { reply_to: replyTo } : {}).catch(() => {})
     } finally {
@@ -1520,10 +1584,28 @@ export function apply(ctx, rawConfig) {
       stopStatus()
       stopFollow()
       if (liveSession) active.delete(liveSession)
+      // Журнал закрывает ход ровно здесь: квитанции и статус уже сняты, а
+      // ответ (или причина отказа) известен.
+      if (item.mid) {
+        const failed = !outcome.ok
+        const reason = outcome.reason || 'unknown'
+        try {
+          if (failed) {
+            await journal.stage(item.mid, 'failed', { reason })
+            trace.write('thread.fail', { mid: item.mid, reason })
+            trace.write('answer.fail', { mid: item.mid, reason })
+          } else {
+            await journal.stage(item.mid, 'answered', { answer: String(answer ?? '').slice(0, 1500) })
+            trace.write('answer.sent', { mid: item.mid, ackMid })
+          }
+        } catch (error) {
+          warn('journal: ход не записан', String(error))
+        }
+      }
     }
   }
 
-  async function handleUpdate(update) {
+  async function handleUpdate(update, delivery = {}) {
     // Тред общий на все экземпляры: перед решением «создавать ли» читаем состояние с диска,
     // иначе второе окно создаст второй тред на то же сообщение.
     if (!state.sessionId) await loadState().catch(() => {})
@@ -1539,6 +1621,9 @@ export function apply(ctx, rawConfig) {
       typing(chatId).catch(() => {})
       const text = markupToMarkdown(body?.text ?? '', body?.markup)
       const notes = await attachmentNotes(body?.attachments, body?.mid)
+      // replyTo нужен и ветке с картинкой ниже: объявлен до неё (TDZ — боевой
+      // дефект: отказ «модель не видит картинки» падал на обращении к replyTo).
+      const replyTo = body?.mid ? String(body.mid) : undefined
       const hasImage = (body?.attachments ?? []).some(item => String(item?.type ?? '') === 'image')
       if (hasImage && notes.length > 0) {
         const chosen = String(state.model ?? '').trim()
@@ -1553,8 +1638,8 @@ export function apply(ctx, rawConfig) {
         }
       }
       const full = [text, ...notes].filter(Boolean).join('\n\n')
-      const replyTo = body?.mid ? String(body.mid) : undefined
-      await handleText(chatId, message?.sender?.user_id ?? '', message?.sender?.name, full, replyTo)
+      await handleText(chatId, message?.sender?.user_id ?? '', message?.sender?.name, full, replyTo, delivery)
+      await finishDelivery(delivery)
       return
     }
     if (type === 'message_callback') {
@@ -1568,7 +1653,21 @@ export function apply(ctx, rawConfig) {
         // не видит, что нажатие принято.
         await call('answer_callback', { callback_id: callbackId, notification: 'Принято' }).catch(error => warn('callback: не ответил', String(error)))
       }
-      await handleText(chatId, callback?.user?.user_id ?? '', callback?.user?.name, String(callback?.payload ?? ''), undefined)
+      await handleText(chatId, callback?.user?.user_id ?? '', callback?.user?.name, String(callback?.payload ?? ''), undefined, delivery)
+      await finishDelivery(delivery)
+    }
+  }
+
+  /**
+   * Закрывает заявку, если ход не встал в очередь: команда, отказ, картинка,
+   * которую модель не видит. Ход очереди закрывает runTurn сам.
+   */
+  async function finishDelivery(delivery) {
+    if (!delivery?.mid || delivery.enqueued) return
+    try {
+      await journal.stage(delivery.mid, 'answered', { answer: '' })
+    } catch (error) {
+      warn('journal: заявка не закрыта', String(error))
     }
   }
 
@@ -1586,108 +1685,78 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-  // Заявка на событие: Desktop поднимает несколько экземпляров плагина (по одному на
-  // окно), и все они опрашивают одного бота. Без заявки MAX-событие обработали бы все —
-  // человек получил бы столько ответов, сколько окон открыто. Побеждает тот, кто первым
-  // создаст файл заявки (`wx` — атомарно); остальным достаётся EEXIST и они молчат.
-  let claimCount = 0
-  async function pruneClaims(dir) {
-    try {
-      const names = await readdir(dir)
-      if (names.length < 400) return
-      const stats = await Promise.all(names.map(async (name) => {
-        const full = path.join(dir, name)
-        const info = await stat(full).catch(() => null)
-        return { full, at: info?.mtimeMs ?? 0 }
-      }))
-      stats.sort((a, b) => b.at - a.at)
-      await Promise.all(stats.slice(300).map((item) => unlink(item.full).catch(() => {})))
-    } catch (error) {
-      warn('заявки: не убрал старые', String(error))
-    }
+  /**
+   * Ключ заявки — mid сообщения (или callback_id): при повторной доставке MAX
+   * он тот же, поэтому вторая заявка проиграет и второго хода не будет.
+   */
+  function updateKey(update) {
+    const mid = update?.message?.body?.mid
+    if (mid !== undefined && mid !== null && String(mid) !== '') return String(mid)
+    const callbackId = update?.callback?.callback_id
+    if (callbackId !== undefined && callbackId !== null && String(callbackId) !== '') return String(callbackId)
+    return ''
   }
 
-  async function claimUpdate(update) {
-    const key = eventKey(update)
-    const taken = await claimEvent(path.join(cfg.stateDir, 'claims'), key, process.pid)
-    if (!taken) return false
-    claimCount += 1
-    if (claimCount % 100 === 0) await pruneClaims(path.join(cfg.stateDir, 'claims'))
-    return true
-  }
-
-  const leader = createLeader({
-    file: path.join(cfg.stateDir, 'leader.json'),
-    onTake: (pid) => log(`вождь: опрос за этим экземпляром (pid ${pid})`),
-  })
-  const ensureLeader = () => leader.ensure()
-  const dropLeadership = () => leader.drop()
-
-  let generation = 0
-  let lastTick = Date.now()
-  let loopInFlight = null
   let rpcSeq = 0
   let mcpProbe = null
   let mcpFails = 0
-  let pollFails = 0
 
-  async function loop() {
-    const myGeneration = ++generation
-    lastTick = Date.now()
-    await loadState()
-    await registerCommands()
-    log(`старт: соединение ${cfg.connection}, тред ${state.sessionId || 'создастся при первом сообщении'}`)
-    while (running && generation === myGeneration) {
-      lastTick = Date.now()
-      if (!(await ensureLeader())) {
-        // Не вождь: молчим, но следим за замком — вождь мог закрыть окно.
-        await new Promise(resolve => { wake = resolve; setTimeout(resolve, 5_000) })
-        wake = null
-        continue
-      }
-      try {
-        const result = await call('get_updates', {
-          timeout: cfg.pollTimeout,
-          limit: 20,
-          ...(state.marker ? { marker: state.marker } : {}),
-        })
-        if (pollFails) {
-          log(`опрос: восстановился после ${pollFails} сбо${pollFails === 1 ? 'я' : 'ев'}`)
-          pollFails = 0
-        }
-        // Пока шёл долгий опрос, цикл могли перезапустить (сторож): тогда этот
-        // ответ уже обработан другим проходом, второй раз его не трогаем.
-        if (generation !== myGeneration) break
-        const raw = result?.raw ?? {}
-        if (Number.isFinite(raw.marker)) {
-          state.marker = raw.marker
-          await saveState()
-        }
-        for (const update of raw.updates ?? []) {
-          if (!running) break
-          try {
-            // Свежий ли я: другой экземпляр мог уже ответить на это событие.
-            if (!(await claimUpdate(update))) continue
-            await handleUpdate(update)
-          } catch (error) {
-            warn('событие: не обработал', String(error))
-          }
-        }
-      } catch (error) {
-        pollFails += 1
-        const delay = Math.min(2_000 * 2 ** (pollFails - 1), 30_000)
-        // Сетевой промах — норма, MAX-ошибка — повод для строки в логе сразу.
-        const network = /fetch failed|network|ENOTFOUND|ECONN|ETIMEDOUT|aborted|timeout/i.test(String(error))
-        if (pollFails === 1 || !network || pollFails % 10 === 0) {
-          log(`опрос: ${network ? 'сеть моргнула' : 'ошибка MAX'} (${pollFails}), повтор через ${delay} мс: ${String(error).slice(0, 120)}`)
-        }
-        await new Promise(resolve => { wake = resolve; setTimeout(resolve, delay) })
-        wake = null
-      }
-    }
-    await dropLeadership()
-    log('остановлен')
+  const transport = {
+    async getUpdates({ marker, signal }) {
+      const params = { timeout: cfg.pollTimeout, limit: 20 }
+      if (marker !== null && marker !== undefined) params.marker = marker
+      const result = await call('get_updates', params, undefined, { signal })
+      return result?.raw ?? {}
+    },
   }
+
+  // Один цикл опроса на весь плагин: вождь (замок-аренда) опрашивает, остальные
+  // ждут; сторож рвёт зависший fetch и перезапускает цикл. queue/runTurn
+  // закрывают журнал хода, поэтому второй ответ на одно сообщение невозможен.
+  const poller = createPoller({
+    transport,
+    lease,
+    journal,
+    trace,
+    solo: process.env.MAXBOT_SOLO === '1',
+    pollTimeout: cfg.pollTimeout,
+    abortAfterMs: cfg.pollTimeout * 1000 + 15_000,
+    // Длинный ход агента занимает тот же event loop: разрыв тика сторожа —
+    // это не сон, если в этот момент есть активный ход или очередь.
+    busy: () => [...chatQueues.values()].some((queue) => queue.busy || queue.items.length > 0),
+    claimKey: updateKey,
+    log,
+    warn,
+    fail,
+    marker: () => (state.marker ?? null),
+    onMarker: async (nextMarker) => {
+      state.marker = advanceMarker(state.marker, nextMarker)
+      await saveState()
+    },
+    onLeader: async () => {
+      leaderHeld = true
+      await loadState()
+      await registerCommands()
+    },
+    onLose: () => { leaderHeld = false },
+    onUpdate: async (update, { mid }) => {
+      const delivery = {
+        mid,
+        enqueued: false,
+        markEnqueued() { this.enqueued = true },
+      }
+      await handleUpdate(update, delivery)
+    },
+    onRecover: async (candidate) => {
+      const ackMid = candidate?.record?.ackMid
+      if (!ackMid) return
+      await call('edit_message', {
+        message_id: ackMid,
+        text: '⚠️ Ответ не доведён: бот перезапускался. Пришлите сообщение ещё раз.',
+        format: 'markdown',
+      }).catch((error) => warn('квитанция: восстановление не отметил', String(error)))
+    },
+  })
 
   try {
     const promptService = ctx.systemPrompt ?? (typeof ctx.get === 'function' ? ctx.get('systemPrompt') : undefined)
@@ -1703,22 +1772,17 @@ export function apply(ctx, rawConfig) {
   }
 
   ctx.effect(() => {
-    running = true
-    loopInFlight = loop().finally(() => { loopInFlight = null })
-    void loopInFlight
-    // Сторож: если цикл опроса встал (сеть, зависший fetch), поднимаем его заново.
-    const watchdog = setInterval(() => {
-      if (!running) return
-      if (Date.now() - lastTick < 180_000) return
-      warn('сторож: опрос не двигался 3 мин — перезапускаю цикл')
-      if (!loopInFlight) loopInFlight = loop().finally(() => { loopInFlight = null })
-      void loopInFlight
-    }, 60_000)
+    void (async () => {
+      // Каталог состояния нужен замку и журналу; на read-only он не создастся —
+      // тогда замок откажет и цикл не стартует (fail-closed политики).
+      await mkdir(cfg.stateDir, { recursive: true }).catch(() => {})
+      await loadState().catch(() => {})
+      log(`старт v${VERSION} (pid ${process.pid}, boot ${lease.boot})`)
+      log(`старт: соединение ${cfg.connection}, тред ${state.sessionId || 'создастся при первом сообщении'}`)
+      await poller.start()
+    })()
     return () => {
-      running = false
-      clearInterval(watchdog)
-      wake?.()
-      void dropLeadership()
+      void poller.stop().then(() => log('остановлен')).catch(() => {})
     }
   })
 
