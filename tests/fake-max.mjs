@@ -21,7 +21,20 @@ export async function startFakeMax() {
     answerCallback: 0,
     sentTexts: [],
     edits: [],
+    // 0.13.11: что плагин реально послал коннектору — тело запроса как есть.
+    invocations: [],
+    answerCallbacks: [],
+    approvals: [],
+    deleteCalls: [],
   }
+  // Ответ на POST /approvals/<id> можно подменить (тесты ошибок коннектора).
+  let approvalResponse = null
+  // Операции, которые коннектор объявляет irreversible: без `approval` он
+  // создаёт согласование и отвечает approval_required (как живой conn-api).
+  // Повтор с `approval` проходит только после решения `/approvals/<id>` —
+  // ровно как в живой БД conn.approvals (status='approved').
+  const approvalGates = new Map()
+  const approvedIds = new Set()
   // Апдейты не удаляются, а живут в очереди: клиент забирает всё, что новее
   // его marker (как MAX). Потерянная клиентом пачка придёт при повторном опросе.
   const queue = []
@@ -68,6 +81,24 @@ export async function startFakeMax() {
         sendJson(response, { ok: true, queued: queue.length, seq: queuedSeq })
         return
       }
+      const token = String(request.headers['x-conn-token'] ?? '')
+      // P1 (0.13.11): решение по согласованию — отдельный маршрут коннектора.
+      if (request.method === 'POST' && url.pathname.startsWith('/approvals/')) {
+        const id = decodeURIComponent(url.pathname.slice('/approvals/'.length))
+        const body = await readJson(request)
+        stats.approvals.push({ id, decision: body.decision, via: body.via, token })
+        const override = approvalResponse?.(id, body)
+        if (override) {
+          const text = JSON.stringify(override.body ?? {})
+          response.writeHead(override.status, { 'content-type': 'application/json', 'content-length': Buffer.byteLength(text) })
+          response.end(text)
+          return
+        }
+        if (body.decision === 'deny') approvedIds.delete(id)
+        else approvedIds.add(id)
+        sendJson(response, { ok: true, id, status: body.decision === 'deny' ? 'denied' : 'approved', decided_via: body.via ?? '' })
+        return
+      }
       if (request.method !== 'POST' || url.pathname !== '/invoke') {
         response.writeHead(404).end('not found')
         return
@@ -75,6 +106,10 @@ export async function startFakeMax() {
       const body = await readJson(request)
       const op = body.op
       const params = body.params ?? {}
+      if (stats.invocations.length < 500) {
+        stats.invocations.push({ op, params, approval: body.approval ?? null, origin: body.origin ?? null, token })
+      }
+      if (op === 'answer_callback') stats.answerCallbacks.push({ ...params })
       if (op === 'get_updates') {
         stats.polls += 1
         const from = Number.isFinite(Number(params.marker)) ? Number(params.marker) : null
@@ -123,7 +158,24 @@ export async function startFakeMax() {
         sendJson(response, { ok: true, payload: {} })
         return
       }
-      if (op === 'delete_message' || op === 'send_buttons') {
+      if (op === 'delete_message') {
+        stats.deleteCalls.push({ params, approval: body.approval ?? null })
+        if (approvalGates.has(op)) {
+          const id = approvalGates.get(op)
+          if (!body.approval) {
+            sendJson(response, { ok: false, status: 'approval_required', approval: id, op, side: 'irreversible' })
+            return
+          }
+          // Живой коннектор смотрит статус в БД: без approved — «не подтверждено».
+          if (!approvedIds.has(body.approval)) {
+            sendJson(response, { ok: false, error: `согласование ${body.approval} не подтверждено` })
+            return
+          }
+        }
+        sendJson(response, { ok: true, payload: {} })
+        return
+      }
+      if (op === 'send_buttons') {
         sendJson(response, { ok: true, payload: {} })
         return
       }
@@ -147,6 +199,10 @@ export async function startFakeMax() {
     url: `http://127.0.0.1:${port}`,
     stats,
     enqueue,
+    /** Подменить ответ /approvals/<id>: fn(id, body) → { status, body } | null. */
+    setApprovalResponse(fn) { approvalResponse = fn },
+    /** Объявить операцию irreversible: без approval — approval_required с этим id. */
+    requireApproval(op, id) { approvalGates.set(op, id) },
     async close() {
       closed = true
       server.closeAllConnections?.()

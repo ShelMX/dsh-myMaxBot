@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict'
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import test from 'node:test'
@@ -194,4 +194,202 @@ test('нет каталога ~/.dsh/sessions — бот всё равно от�
     await rm(dir, { recursive: true, force: true })
     await rm(home, { recursive: true, force: true })
   }
+})
+
+// 0.13.11, T5: ошибки `state` в ожидании хода раньше глотались молча — в
+// bot.log не было ни строки, зависание было видно только счётчиком в MAX.
+test('state падает в ожидании хода — один WARN на серию в bot.log', { timeout: 30_000 }, async () => {
+  const server = await startFakeMax()
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'maxbot-statefail-'))
+  await writeFile(path.join(dir, 'token'), 'test-token\n')
+  server.enqueue({
+    update_type: 'message_created',
+    timestamp: 1,
+    message: {
+      body: { mid: 'mid.statefail', text: 'привет' },
+      recipient: { chat_id: '779' },
+      sender: { user_id: '6049403', name: 'Владелец' },
+    },
+  })
+  const fake = fakeCtx()
+  let stateCalls = 0
+  let prompted = false
+  // До постановки в тред `state` жив (иначе упадёт `before` в answerInSession),
+  // а после — цикл ожидания хода получает ошибку на каждом опросе: эта серия
+  // и должна дать ровно один WARN. `followActivity` свои ошибки глотает молча.
+  const controller = fake.ctx.sessionController
+  const origPrompt = controller.prompt.bind(controller)
+  controller.prompt = async (args, signal) => {
+    prompted = true
+    return origPrompt(args, signal)
+  }
+  controller.state = async ({ sessionId }) => {
+    stateCalls += 1
+    if (!prompted) return { sessionId, cursor: 0, running: false }
+    throw new Error('not found: session gone')
+  }
+  try {
+    apply(fake.ctx, {
+      stateDir: dir,
+      tokenFile: path.join(dir, 'token'),
+      apiUrl: server.url,
+      connection: 'test',
+      cwd: dir,
+      allowed: '6049403',
+      pollTimeout: 2,
+      mcpUrl: 'http://127.0.0.1:9/mcp',
+      mcpTimeoutMs: 1000,
+    })
+    await waitUntil(
+      () => server.stats.edits.some((edit) => String(edit.text).includes('Тред агента пропал')),
+      20_000,
+    )
+    assert.ok(stateCalls >= 5, `ожидание хода опрашивало state: ${stateCalls}`)
+    const log = await readFile(path.join(dir, 'bot.log'), 'utf8')
+    const series = log.match(/ход: состояние сессии не читается/g) ?? []
+    assert.equal(series.length, 1, `один WARN на серию одинаковых ошибок: ${JSON.stringify(log.match(/WARN.*/g))}`)
+  } finally {
+    await fake.cleanup()
+    await sleep(400)
+    await server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+})
+
+
+/* ------------------------------------------------------------------ */
+/* 0.13.11, P1/P2: согласование через коннектор и пустой callback_id.   */
+/* ------------------------------------------------------------------ */
+
+const APPROVAL_ID = '6f036ab8-74f9-4c59-bcb8-561e181431a5'
+
+function callbackUpdate(payload, callbackId) {
+  return {
+    update_type: 'message_callback',
+    callback: {
+      callback_id: callbackId,
+      user: { user_id: 6049403, name: 'Владелец' },
+      payload,
+      message: { recipient: { chat_id: '777' }, body: { mid: 'mid.callback' } },
+    },
+  }
+}
+
+/** Плагин против fake-коннектора: свой stateDir, свой сервер, чистый выход. */
+async function withPlugin(fn) {
+  const server = await startFakeMax()
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'maxbot-approval-'))
+  await writeFile(path.join(dir, 'token'), 'test-token\n')
+  // Чат уже известен боту (в бою — из предыдущих сообщений): кнопки удаления
+  // показываются только когда есть куда отвечать.
+  await writeFile(path.join(dir, 'state.json'), JSON.stringify({ chatId: '777' }))
+  const fake = fakeCtx()
+  apply(fake.ctx, {
+    stateDir: dir,
+    tokenFile: path.join(dir, 'token'),
+    apiUrl: server.url,
+    connection: 'test',
+    cwd: dir,
+    allowed: '6049403',
+    pollTimeout: 1,
+    mcpUrl: 'http://127.0.0.1:9/mcp',
+    mcpTimeoutMs: 1000,
+  })
+  try {
+    await waitUntil(() => server.stats.polls > 0, 10_000)
+    await fn({ server, dir, fake })
+  } finally {
+    await fake.cleanup()
+    // poller.stop() не отдаёт промис: даём циклу закрыть журнал/трассу.
+    await sleep(400)
+    await server.close()
+    await rm(dir, { recursive: true, force: true })
+  }
+}
+
+test('approve: POST /approvals/<id> с телом и токеном, затем операция и «Выполнено»', { timeout: 30_000 }, async () => {
+  await withPlugin(async ({ server, fake }) => {
+    server.requireApproval('delete_message', APPROVAL_ID)
+    const tool = fake.tools.find((item) => item.name === 'max_delete')
+    assert.ok(tool, 'инструмент max_delete зарегистрирован')
+    const asked = await tool.execute({ message_id: 'mid.victim' })
+    assert.match(String(asked?.text ?? ''), /запрошено подтверждение/)
+
+    server.enqueue(callbackUpdate(`approve:${APPROVAL_ID}`, 'cb-approve-1'))
+    await waitUntil(() => server.stats.sentTexts.some((text) => /Выполнено: delete_message|Не вышло:/.test(String(text))), 15_000)
+    assert.ok(
+      server.stats.sentTexts.some((text) => String(text).includes('Выполнено: delete_message')),
+      `в чат ушло «Выполнено»: ${JSON.stringify(server.stats.sentTexts)}`,
+    )
+
+    assert.deepEqual(server.stats.approvals, [
+      { id: APPROVAL_ID, decision: 'approve', via: 'max-bot', token: 'test-token' },
+    ])
+    // Операция повторилась только после подтверждения: [без approval, с approval].
+    assert.deepEqual(server.stats.deleteCalls.map((call) => call.approval), [null, APPROVAL_ID])
+    // Нормальный callback_id по-прежнему гасит «часики» как раньше.
+    assert.deepEqual(server.stats.answerCallbacks[0], { callback_id: 'cb-approve-1', notification: 'Принято' })
+  })
+})
+
+test('deny: POST /approvals/<id> с decision=deny, «Отменено», повторной операции нет', { timeout: 30_000 }, async () => {
+  await withPlugin(async ({ server, fake }) => {
+    server.requireApproval('delete_message', APPROVAL_ID)
+    const tool = fake.tools.find((item) => item.name === 'max_delete')
+    await tool.execute({ message_id: 'mid.victim' })
+
+    server.enqueue(callbackUpdate(`deny:${APPROVAL_ID}`, 'cb-deny-1'))
+    await waitUntil(() => server.stats.sentTexts.some((text) => String(text).includes('Отменено: delete_message')), 15_000)
+
+    assert.deepEqual(server.stats.approvals, [
+      { id: APPROVAL_ID, decision: 'deny', via: 'max-bot', token: 'test-token' },
+    ])
+    assert.deepEqual(server.stats.deleteCalls.map((call) => call.approval), [null], 'повторной операции нет')
+  })
+})
+
+test('approve: коннектор ответил 500/404 — ошибка владельцу, операции нет', { timeout: 60_000 }, async () => {
+  for (const status of [500, 404]) {
+    await withPlugin(async ({ server, dir, fake }) => {
+      server.requireApproval('delete_message', APPROVAL_ID)
+      server.setApprovalResponse(() => ({ status, body: { error: `boom-${status}` } }))
+      const tool = fake.tools.find((item) => item.name === 'max_delete')
+      await tool.execute({ message_id: 'mid.victim' })
+
+      server.enqueue(callbackUpdate(`approve:${APPROVAL_ID}`, `cb-err-${status}`))
+      await waitUntil(
+        () => server.stats.sentTexts.some((text) => /Не удалось подтвердить|Не вышло:/.test(String(text))),
+        15_000,
+      )
+      assert.ok(
+        server.stats.sentTexts.some((text) => String(text).includes('Не удалось подтвердить')),
+        `${status}: ошибка владельцу: ${JSON.stringify(server.stats.sentTexts)}`,
+      )
+
+      assert.deepEqual(server.stats.deleteCalls.map((call) => call.approval), [null], `${status}: операции без подтверждения нет`)
+      assert.equal(server.stats.deleteCalls.length, 1, `${status}: второго delete_message нет`)
+      const log = await readFile(path.join(dir, 'bot.log'), 'utf8')
+      assert.match(log, /согласование: не подтвердил/)
+    })
+  }
+})
+
+test('пустой callback_id: answer_callback не уходит, один WARN на серию; нормальный id — как раньше', { timeout: 30_000 }, async () => {
+  await withPlugin(async ({ server, dir }) => {
+    for (const bad of ['', '   ', 12345]) server.enqueue(callbackUpdate('/dismiss', bad))
+    await waitUntil(async () => {
+      const names = await readdir(path.join(dir, 'journal')).catch(() => [])
+      return names.length >= 3
+    }, 15_000)
+    await sleep(400)
+
+    const log = await readFile(path.join(dir, 'bot.log'), 'utf8')
+    const warned = log.split('\n').filter((line) => line.includes('callback: пустой callback_id'))
+    assert.equal(warned.length, 1, `один WARN на серию одинаковых: ${JSON.stringify(warned)}`)
+    assert.equal(server.stats.answerCallback, 0, 'с пустым/нестроковым id вызова нет')
+
+    server.enqueue(callbackUpdate('/dismiss', 'cb-ok'))
+    await waitUntil(() => server.stats.answerCallbacks.length === 1, 10_000)
+    assert.deepEqual(server.stats.answerCallbacks[0], { callback_id: 'cb-ok', notification: 'Принято' })
+  })
 })

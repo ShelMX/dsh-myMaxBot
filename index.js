@@ -467,6 +467,153 @@ export function lastAssistantText(records) {
   return answer
 }
 
+/* ------------------------------------------------------------------ */
+/* Лента сессии: склеенные zstd-фреймы                                 */
+/* ------------------------------------------------------------------ */
+
+const ZSTD_MAGIC = Buffer.from([0x28, 0xb5, 0x2f, 0xfd])
+
+/**
+ * Конец zstd-фрейма в `buffer`, начиная с `start` (там должна быть магия).
+ * Структура — RFC 8878: magic (4) → Frame_Header_Descriptor (1) →
+ * Window_Descriptor (если не Single_Segment) → Dictionary_ID (0/1/2/4) →
+ * Frame_Content_Size (0/1/2/4/8) → блоки: 3-байтовый заголовок
+ * (last-бит, 2 бита типа, 21 бит размера) + содержимое. Содержимое RLE —
+ * один байт вместо `Block_Size`; Raw/Compressed — ровно `Block_Size`.
+ * null — структура не сходится (обрезанный или не фрейм вовсе).
+ */
+function zstdFrameEnd(buffer, start) {
+  if (start + 5 > buffer.length) return null
+  if (!buffer.subarray(start, start + 4).equals(ZSTD_MAGIC)) return null
+  let cursor = start + 5 // магия + Frame_Header_Descriptor
+  const descriptor = buffer[start + 4]
+  const contentSizeFlag = descriptor >> 6
+  const singleSegment = (descriptor >> 5) & 1
+  const hasChecksum = ((descriptor >> 2) & 1) === 1
+  const dictionaryIdFlag = descriptor & 3
+  if (!singleSegment) cursor += 1 // Window_Descriptor
+  cursor += [0, 1, 2, 4][dictionaryIdFlag] ?? 0
+  const contentSizeBytes = contentSizeFlag === 0
+    ? (singleSegment ? 1 : 0)
+    : [0, 2, 4, 8][contentSizeFlag]
+  cursor += contentSizeBytes
+  if (cursor > buffer.length) return null
+  for (;;) {
+    if (cursor + 3 > buffer.length) return null
+    const header = buffer[cursor] | (buffer[cursor + 1] << 8) | (buffer[cursor + 2] << 16)
+    cursor += 3
+    const last = (header & 1) === 1
+    const blockType = (header >> 1) & 3
+    const blockSize = header >>> 3
+    if (blockType === 3) return null // зарезервированный тип — не фрейм
+    cursor += blockType === 1 ? 1 : blockSize // RLE: в блоке один байт
+    if (cursor > buffer.length) return null
+    if (last) break
+  }
+  if (hasChecksum) {
+    cursor += 4
+    if (cursor > buffer.length) return null
+  }
+  return cursor
+}
+
+/**
+ * Распаковать ВСЕ zstd-фреймы файла и склеить результат.
+ *
+ * `zstdDecompressSync` останавливается на первом фрейме: на живом логе DSH
+ * (109 фреймов / 257 записей; на большом — 25 027 фреймов) он отдавал одну
+ * запись, и `pageEvents` видел только её. `indexOf` здесь только ищет кандидата
+ * на магию (ложные срабатывания внутри сжатых данных неизбежны), а граница
+ * фрейма считается по структуре: заголовок, блоки с битом last, тип/размер.
+ * Кандидат, у которого структура не сошлась, пропускается. Обрезанный последний
+ * фрейм (DSH дописывает ленту) не разбирается и не роняет чтение; мусор в
+ * начале пропускается.
+ */
+export function decodeZstdFrames(buffer) {
+  const chunks = []
+  let cursor = 0
+  while (cursor < buffer.length) {
+    const start = buffer.indexOf(ZSTD_MAGIC, cursor)
+    if (start < 0) break
+    const end = zstdFrameEnd(buffer, start)
+    if (end === null) {
+      cursor = start + 1
+      continue
+    }
+    try {
+      chunks.push(zlib.zstdDecompressSync(buffer.subarray(start, end)))
+      cursor = end
+    } catch {
+      // Ложная магия внутри сжатых данных: структура сошлась, но это не фрейм.
+      cursor = start + 1
+    }
+  }
+  return Buffer.concat(chunks)
+}
+
+/** Строки JSONL ленты → объекты; битая строка не рвёт всю ленту. */
+export function parseEventRows(text) {
+  return String(text ?? '')
+    .split('\n')
+    .filter(Boolean)
+    .map((line) => {
+      try { return JSON.parse(line) } catch { return null }
+    })
+    .filter(Boolean)
+}
+
+// Кэш разобранной ленты: collectDeliverables перечитывает её десятки раз за
+// ход, а большой лог — 25 027 фреймов. Ключ — файл + размер + mtime.
+const sessionLogCache = new Map()
+
+/**
+ * Страница событий после seq — прямо из лога сессии, без API наблюдения.
+ * `sessionController.events()` без курсора отдавал пусто, а `wait()` на
+ * простаивающем треде не даёт записей; диск даёт точную ленту и не зависит
+ * от живости наблюдения.
+ */
+export function pageEvents(sessionId, afterSeq, { root, warn = () => {} } = {}) {
+  const base = root ?? path.join(os.homedir(), '.dsh', 'sessions')
+  const cached = sessionLogCache.get(sessionId)
+  let file = cached?.file && fs.existsSync(cached.file) ? cached.file : ''
+  if (!file) {
+    let projects = []
+    try {
+      projects = fs.readdirSync(base)
+    } catch (error) {
+      // ENOENT — «ленты ещё нет»; остальное (EACCES, EMFILE) — сбой, но без него
+      // карточки ответа молча пропали бы, поэтому оставляем след в логе.
+      if (error?.code !== 'ENOENT') warn('лента сессии: каталог не прочитал', String(error).slice(0, 120))
+      return []
+    }
+    for (const project of projects) {
+      const candidate = path.join(base, project, sessionId, 'session.v4.jsonl.zstd')
+      if (fs.existsSync(candidate)) { file = candidate; break }
+    }
+    if (!file) return []
+  }
+  let stat
+  try {
+    stat = fs.statSync(file)
+  } catch (error) {
+    warn('лента сессии: не прочитал', String(error).slice(0, 120))
+    return []
+  }
+  let rows
+  if (cached && cached.file === file && cached.size === stat.size && cached.mtimeMs === stat.mtimeMs) {
+    rows = cached.rows
+  } else {
+    try {
+      rows = parseEventRows(decodeZstdFrames(fs.readFileSync(file)).toString('utf8'))
+    } catch (error) {
+      warn('лента сессии: не прочитал', String(error).slice(0, 120))
+      return []
+    }
+    sessionLogCache.set(sessionId, { file, size: stat.size, mtimeMs: stat.mtimeMs, rows })
+  }
+  return rows.filter((row) => typeof row?.seq !== 'number' || row.seq > afterSeq)
+}
+
 export function apply(ctx, rawConfig) {
   // Живой статус: последняя активность агента из потока событий сессии.
   const active = new Map() // sessionId → строка активности
@@ -618,7 +765,14 @@ export function apply(ctx, rawConfig) {
     onTake: (info) => log(`вождь: опрос за этим экземпляром (pid ${info.pid}, boot ${info.boot ?? lease.boot})`),
     onLost: (info) => warn(`замок потерян (${info?.reason ?? info}) — опрос остановлен до следующего круга`),
   })
-  const journal = createJournal({ dir: path.join(cfg.stateDir, 'journal') })
+  // Владелец записи журнала — этот экземпляр: pid/startedAt отличают его от
+  // прошлого процесса с переиспользованным pid, boot — от второго окна Desktop.
+  const journal = createJournal({
+    dir: path.join(cfg.stateDir, 'journal'),
+    pid: lease.pid,
+    boot: lease.boot,
+    startedAt: lease.startedAt,
+  })
   // MAXBOT_TRACE=1 → журнал трассы рядом с состоянием (в живом профиле это
   // ~/.dsh/maxbot/trace.jsonl; тесты дают свой stateDir и живую папку не трогают).
   const trace = createTrace({
@@ -709,6 +863,46 @@ export function apply(ctx, rawConfig) {
       const error = new Error(`conn-api ${response.status}: ${String(body?.error ?? body?.text ?? '').slice(0, 200)}`)
       error.payload = body
       throw error
+    }
+    return body
+  }
+
+  /**
+   * Решение по согласованию — отдельный маршрут коннектора: POST /approvals/<id>.
+   *
+   * Запись `conn.approvals` живёт в БД коннектора: повтор операции с
+   * `approval=<id>` проходит только при `status='approved'`. Плагин не может
+   * подтвердить запись «сам себе» — переданный `approval` лишь ссылается на неё
+   * (живой дефект 0.13.10: удаление не выполнялось, WARN «согласование … не
+   * подтверждено», запись оставалась pending). Тот же токен и дедлайн, что у
+   * прямого вызова `call`.
+   */
+  async function decideApproval(id, decision) {
+    const started = Date.now()
+    const token = (await readFile(cfg.tokenFile, 'utf8')).trim()
+    const deadlineMs = Math.max(30_000, cfg.mcpTimeoutMs)
+    let response
+    try {
+      response = await fetch(`${cfg.apiUrl}/approvals/${encodeURIComponent(id)}`, {
+        method: 'POST',
+        headers: { 'x-conn-token': token, 'content-type': 'application/json' },
+        body: JSON.stringify({ decision, via: 'max-bot' }),
+        signal: withDeadline(undefined, deadlineMs),
+      })
+    } catch (error) {
+      logCall('approvals', 'direct', false, Date.now() - started, String(error).slice(0, 110))
+      throw new Error(`коннектор недоступен: ${String(error?.message ?? error).slice(0, 200)}`)
+    }
+    const body = await response.json().catch(() => ({}))
+    logCall('approvals', 'direct', response.ok && body?.ok === true, Date.now() - started,
+      response.ok ? '' : `HTTP ${response.status}`)
+    if (!response.ok) {
+      const detail = String(body?.error ?? body?.note ?? body?.text ?? '').slice(0, 200)
+      throw new Error(`conn-api ${response.status}: ${detail}`)
+    }
+    if (body?.ok !== true) {
+      const note = String(body?.note ?? body?.status ?? body?.error ?? 'без причины').slice(0, 200)
+      throw new Error(`согласование не решено: ${note}`)
     }
     return body
   }
@@ -1035,6 +1229,9 @@ export function apply(ctx, rawConfig) {
     let cursor = before?.cursor ?? 0
     let misses = 0
     let stalledSince = 0
+    // Серия одинаковых ошибок `state` — один WARN, а не строка каждые 800 мс:
+    // иначе зависание видно только счётчиком в MAX, а в bot.log тишина.
+    let stateError = ''
     for (;;) {
       // «Форсировать» под статусом: прекращаем ждать и отдаём то, что известно сейчас.
       if (typeof options.forced === 'function' && options.forced()) {
@@ -1047,9 +1244,14 @@ export function apply(ctx, rawConfig) {
       try {
         view = await ctx.sessionController.state({ sessionId }, probe.signal)
         misses = 0
+        stateError = ''
       } catch (error) {
         failure = String(error?.message ?? error)
         misses += 1
+        if (failure !== stateError) {
+          stateError = failure
+          warn(`ход: состояние сессии не читается (${failure.slice(0, 120)}) — жду, семантика ожидания прежняя`)
+        }
         // Тред пропал (удалён/снесён) — говорим прямо, а не висим молча.
         if (misses >= 5 && /not[- ]?found|gone|disposed|unknown session/i.test(failure)) {
           return `Тред агента пропал (${failure.slice(0, 120)}). Создайте новый командой /rethread и повторите.`
@@ -1062,8 +1264,12 @@ export function apply(ctx, rawConfig) {
       if (finished) break
       // Ход не начался: сообщение ушло, но агент к нему не приступил.
       if (view && view.running === false) {
-        if (!stalledSince) stalledSince = Date.now()
+        if (!stalledSince) {
+          stalledSince = Date.now()
+          warn(`ход: не начался (running=false, курсор ${cursor}) — жду до 120 с, потом отдам «агент занят или упал»`)
+        }
         if (Date.now() - stalledSince > 120000) {
+          warn(`ход: не начался за ${Math.round((Date.now() - stalledSince) / 1000)} с — отдаю «агент занят или упал»`)
           return 'Сообщение принято, но ход не начался (агент занят или упал). Проверьте тред в интерфейсе.'
         }
       } else {
@@ -1087,47 +1293,6 @@ export function apply(ctx, rawConfig) {
    * отправил сам. Раньше окно закрывалось на первом `turn/end` — из-за этого
    * картинка из следующего хода терялась.
    */
-  const sessionFiles = new Map()
-  /**
-   * Страница событий после seq — прямо из лога сессии, без API наблюдения.
-   * `sessionController.events()` без курсора отдавал пусто, а `wait()` на простаивающем
-   * треде не даёт записей; диск даёт точную ленту и не зависит от живости наблюдения.
-   */
-  async function pageEvents(sessionId, afterSeq) {
-    let file = sessionFiles.get(sessionId)
-    if (!file || !fs.existsSync(file)) {
-      const root = path.join(os.homedir(), '.dsh', 'sessions')
-      file = ''
-      // На свежей машине каталога сессий ещё нет: это не повод не отвечать.
-      let projects = []
-      try {
-        projects = fs.readdirSync(root)
-      } catch (error) {
-        // ENOENT — «ленты ещё нет»; остальное (EACCES, EMFILE) — сбой, но без него
-        // карточки ответа молча пропали бы, поэтому оставляем след в логе.
-        if (error?.code !== 'ENOENT') warn('лента сессии: каталог не прочитал', String(error).slice(0, 120))
-        return []
-      }
-      for (const project of projects) {
-        const candidate = path.join(root, project, sessionId, 'session.v4.jsonl.zstd')
-        if (fs.existsSync(candidate)) { file = candidate; break }
-      }
-      if (!file) return []
-      sessionFiles.set(sessionId, file)
-    }
-    let rows = []
-    try {
-      const text = zlib.zstdDecompressSync(fs.readFileSync(file)).toString('utf8')
-      rows = text.split('\n').filter(Boolean).map((line) => {
-        try { return JSON.parse(line) } catch { return null }
-      }).filter(Boolean)
-    } catch (error) {
-      warn('лента сессии: не прочитал', String(error).slice(0, 120))
-      return []
-    }
-    return rows.filter((row) => typeof row?.seq !== 'number' || row.seq > afterSeq)
-  }
-
   async function collectDeliverables(sessionId, afterSeq) {
     const started = Date.now()
     let through = 0
@@ -1137,7 +1302,7 @@ export function apply(ctx, rawConfig) {
     while (Date.now() - started < 25_000) {
       let pageRecords = []
       try {
-        pageRecords = await pageEvents(sessionId, after)
+        pageRecords = pageEvents(sessionId, after, { warn })
       } catch (error) {
         warn('доставка хода: события не прочитал', String(error).slice(0, 120))
         break
@@ -1211,7 +1376,24 @@ export function apply(ctx, rawConfig) {
       }
       pendingApprovals.delete(id)
       if (action === 'deny') {
+        // Запись должна получить status='denied', иначе висит pending вечно.
+        // Владельцу всё равно говорим «Отменено»: отказ решения не должен
+        // выглядеть как «ничего не произошло».
+        try {
+          await decideApproval(id, 'deny')
+        } catch (error) {
+          warn('согласование: не отклонил', String(error))
+        }
         await send(chatId, `Отменено: ${pending.op}.`).catch(() => {})
+        return
+      }
+      // Сначала решение в коннекторе, и только при ok:true — сама операция:
+      // иначе коннектор ответит «согласование … не подтверждено» (живой дефект).
+      try {
+        await decideApproval(id, 'approve')
+      } catch (error) {
+        warn('согласование: не подтвердил', String(error))
+        await send(chatId, `Не удалось подтвердить: ${String(error?.message ?? error).slice(0, 200)}`).catch(() => {})
         return
       }
       try {
@@ -1615,6 +1797,9 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  // Серия callback-апдейтов без валидного callback_id — один WARN (как warnSeries).
+  let callbackIdWarned = false
+
   async function handleUpdate(update, delivery = {}) {
     // Тред общий на все экземпляры: перед решением «создавать ли» читаем состояние с диска,
     // иначе второе окно создаст второй тред на то же сообщение.
@@ -1657,11 +1842,19 @@ export function apply(ctx, rawConfig) {
       const chatId = String(callback?.message?.recipient?.chat_id ?? state.chatId ?? '')
       if (!chatId) return
       state.chatId = chatId
-      const callbackId = String(callback?.callback_id ?? '')
+      // 0.13.11: в коннектор уходит только настоящий строковый id. Раньше любой
+      // `callback_id` приводился к строке; пустой/нестроковый давал вызов без
+      // валидного id (живой WARN «Missing required parameter: callback_id»).
+      const rawCallbackId = callback?.callback_id
+      const callbackId = typeof rawCallbackId === 'string' ? rawCallbackId.trim() : ''
       if (callbackId) {
+        callbackIdWarned = false
         // Без answer_callback кнопка в MAX крутится бесконечно, а пользователь
         // не видит, что нажатие принято.
         await call('answer_callback', { callback_id: callbackId, notification: 'Принято' }).catch(error => warn('callback: не ответил', String(error)))
+      } else if (!callbackIdWarned) {
+        callbackIdWarned = true
+        warn(`callback: пустой callback_id — answer_callback не отправляю (${typeof rawCallbackId})`)
       }
       await handleText(chatId, callback?.user?.user_id ?? '', callback?.user?.name, String(callback?.payload ?? ''), undefined, delivery)
       await finishDelivery(delivery)

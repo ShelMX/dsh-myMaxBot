@@ -250,6 +250,10 @@ test('resume: received → один повторный ход, ack → толь�
     for (const mid of ['r.1', 'a.1']) {
       const record = await ctx.journal.read(mid)
       record.at = Date.now() - 60_000
+      // Прошлый экземпляр: его pid уже мёртв. С нашим pid (0.13.11) запись —
+      // живой ход, и восстановление её не трогает.
+      record.pid = 4_000_007
+      record.startedAt = Date.now() - 3_600_000
       await writeFile(path.join(ctx.journal.dir, `${mid}.json`), JSON.stringify(record))
     }
     const recovered = []
@@ -291,6 +295,9 @@ test('resume: исчерпанные attempts закрываются failed бе
     const record = await ctx.journal.read('g.1')
     record.attempts = 3
     record.at = Date.now() - 60_000
+    // Прошлый экземпляр (см. тест выше): чужой мёртвый pid и его время старта.
+    record.pid = 4_000_007
+    record.startedAt = Date.now() - 3_600_000
     await writeFile(path.join(ctx.journal.dir, 'g.1.json'), JSON.stringify(record))
     const transport = recorder(() => ({ raw: { updates: [], marker: 1 } }))
     const poller = makePoller({ ...ctx, transport })

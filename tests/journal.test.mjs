@@ -63,7 +63,9 @@ test('failed — терминальная: после неё стадий нет
 test('resume: received старше 40 с — retry, ack/thread — recover, молодые и терминальные — нет', async () => {
   const dir = await tempDir()
   try {
-    const journal = createJournal({ dir })
+    // Записи прошлого экземпляра: pid, которого уже нет. Иначе (0.13.11)
+    // запись с нашим pid — живой ход, и она сознательно не кандидат.
+    const journal = createJournal({ dir, pid: 4_000_007 })
     const old = Date.now() - 41_000
     for (const [mid, stage, at] of [
       ['r.1', 'received', old],
@@ -93,7 +95,7 @@ test('resume: received старше 40 с — retry, ack/thread — recover, м�
 test('resume: исчерпанные attempts — giveup, bumpAttempt считает', async () => {
   const dir = await tempDir()
   try {
-    const journal = createJournal({ dir, maxAttempts: 2 })
+    const journal = createJournal({ dir, maxAttempts: 2, pid: 4_000_007 })
     await journal.claim('mid.g')
     const updated = await journal.bumpAttempt('mid.g')
     assert.equal(updated.attempts, 2)
