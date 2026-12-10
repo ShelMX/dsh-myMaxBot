@@ -59,7 +59,7 @@ test('заявка на событие до обработки, маркер —
 })
 
 test('перед созданием треда состояние перечитывается', () => {
-  assert.match(source, /if \(!state\.sessionId\) await loadState\(\)/)
+  assert.match(source, /if \(!stateLoaded\) await loadState\(\)/)
 })
 
 test('тред создаётся либо по workspaceId, либо по cwd — не по обоим', () => {
@@ -68,8 +68,8 @@ test('тред создаётся либо по workspaceId, либо по cwd �
   const call = source.indexOf('ctx.sessionController.create(')
   assert.ok(call > 0, 'вызов создания сессии должен существовать')
   const body = source.slice(call, call + 400)
-  assert.match(body, /workspaceId \? \{ workspaceId \} : \{ cwd: cfg\.cwd \}/)
-  assert.doesNotMatch(body, /cwd: cfg\.cwd,\s*\n\s*\.\.\.\(workspaceId/, 'оба аргумента сразу запрещены')
+  assert.match(body, /workspaceId \? \{ workspaceId \} : \{ cwd: settings\.cwd \}/)
+  assert.doesNotMatch(body, /cwd: settings\.cwd,\s*\n\s*\.\.\.\(workspaceId/, 'оба аргумента сразу запрещены')
 })
 
 test('ключ заявки — mid сообщения, а не update_id', () => {

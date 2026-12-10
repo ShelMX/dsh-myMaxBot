@@ -1,10 +1,16 @@
 name: version-tag
 
-# Правило: версия в package.json обязана иметь тег v<version>.
-# Без тега CI красный — тогда «в чате 0.7.0, в GitHub 0.3.4» невозможно.
+# Правило (REPO-STANDARD §8.6):
+#   1) версия из package.json имеет тег vX.Y.Z;
+#   2) тег указывает на коммит, в котором манифест уже содержит эту версию
+#      (main может быть впереди тега);
+#   3) в CHANGELOG есть ## [X.Y.Z] со строкой «Номер:»;
+#   4) в CHANGELOG есть ## [Unreleased];
+#   5) README не содержит номера версии.
 on:
   push:
     branches: [main]
+    tags: ['v*']
 
 jobs:
   check:
@@ -13,28 +19,70 @@ jobs:
       - uses: actions/checkout@v4
         with:
           fetch-depth: 0
-      - name: Версия из package.json имеет тег
+      - name: Версия из package.json
+        id: ver
         run: |
           version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "package.json: $version"
-          if git rev-parse -q --verify "refs/tags/v$version" >/dev/null; then
-            echo "тег v$version есть"
-          else
-            echo "::error::нет тега v$version — создайте тег и запушьте его вместе с версией"
+
+      - name: Тег vX.Y.Z есть и указывает на коммит с этой версией
+        env:
+          V: ${{ steps.ver.outputs.version }}
+        run: |
+          set -euo pipefail
+          tag="v$V"
+          git rev-parse -q --verify "refs/tags/$tag" >/dev/null || {
+            echo "::error::нет тега $tag — создайте его и запушьте"; exit 1; }
+          commit=$(git rev-parse "$tag^{commit}")
+          at_commit=$(git show "$commit:package.json" | python3 -c "import json,sys;print(json.load(sys.stdin)['version'])")
+          echo "тег $tag → $commit; version в манифесте коммита: $at_commit"
+          if [ "$at_commit" != "$V" ]; then
+            echo "::error::$tag указывает на коммит с version=$at_commit, а в package.json $V"
             exit 1
           fi
-          if ! test "$(git rev-parse HEAD)" = "$(git rev-parse "refs/tags/v$version^{commit}")"; then
-            echo "::error::тег v$version указывает не на текущий HEAD — перенесите тег на коммит с этой версией"
-            exit 1
-          fi
-          echo "тег v$version указывает на HEAD"
-      - name: README знает текущую версию
+
+      - name: CHANGELOG — раздел версии со строкой Номер и Unreleased
+        env:
+          V: ${{ steps.ver.outputs.version }}
         run: |
-          version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
-          grep -q "Версия: $version" README.md || { echo "::error::README не упоминает Версия: $version"; exit 1; }
-      - name: Версия есть в CHANGELOG и назван номер
+          python3 - <<'PY'
+          import os, re, sys
+          version = os.environ["V"]
+          text = open("CHANGELOG.md", encoding="utf-8").read()
+          errors = []
+          if not re.search(r"^## \[Unreleased\]", text, re.M):
+              errors.append("нет раздела ## [Unreleased]")
+          heading = re.search(r"^## \[" + re.escape(version) + r"\][^\n]*$", text, re.M)
+          if not heading:
+              errors.append(f"нет раздела ## [{version}]")
+          else:
+              rest = text[heading.end():]
+              nxt = re.search(r"^## ", rest, re.M)
+              block = rest[:nxt.start()] if nxt else rest
+              if not re.search(r"^Номер: (patch|minor|major) — \S", block, re.M):
+                  errors.append(f"в разделе ## [{version}] нет строки 'Номер: patch|minor|major — причина'")
+          if errors:
+              for e in errors:
+                  print(f"::error::{e}")
+              sys.exit(1)
+          print(f"CHANGELOG: ## [{version}] и ## [Unreleased] на месте")
+          PY
+
+      - name: README не содержит номера версии
+        env:
+          V: ${{ steps.ver.outputs.version }}
         run: |
-          version=$(python3 -c "import json;print(json.load(open('package.json'))['version'])")
-          grep -q "^## $version" CHANGELOG.md || { echo "::error::в CHANGELOG нет раздела ## $version"; exit 1; }
-          awk -v v="$version" '$0 ~ "^## "v" " {found=1} found && /^Номер: (patch|minor|major) — / {ok=1; exit} found && /^## / && $0 !~ "^## "v" " {exit} END {exit ok?0:1}' CHANGELOG.md \
-            || { echo "::error::в разделе ## $version нет строки 'Номер: patch|minor|major — причина'"; exit 1; }
+          set -euo pipefail
+          bad=0
+          for f in README.md README.en.md README.zh.md; do
+            [ -f "$f" ] || continue
+            if grep -qF "$V" "$f"; then
+              echo "::error::$f содержит номер версии $V"; bad=1
+            fi
+            if grep -qE 'Версия:[[:space:]]*v?[0-9]|Version:[[:space:]]*v?[0-9]|版本[:：][[:space:]]*v?[0-9]' "$f"; then
+              echo "::error::$f содержит строку с номером версии"; bad=1
+            fi
+          done
+          [ "$bad" -eq 0 ] || exit 1
+          echo "README без номера версии"

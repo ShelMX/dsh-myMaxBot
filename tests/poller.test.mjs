@@ -22,7 +22,7 @@ async function setup() {
   const update = {
     update_type: 'message_created',
     timestamp: 1,
-    message: { body: { mid: 'mid.1', text: 'привет' }, recipient: { chat_id: '777' }, sender: { user_id: '6049403' } },
+    message: { body: { mid: 'mid.1', text: 'привет' }, recipient: { chat_id: '777' }, sender: { user_id: '123456789' } },
   }
   return { dir, stateDir, journal, lease, events, warnings, trace, update }
 }
@@ -407,7 +407,7 @@ test('received дорабатывается повторно по интерва
   // resumeEveryMs, attempts растут, исчерпание attempts закрывает failed.
   const update = {
     update_type: 'message_created',
-    message: { body: { mid: 'mid.recover', text: 'x' }, recipient: { chat_id: '777' }, sender: { user_id: '6049403' } },
+    message: { body: { mid: 'mid.recover', text: 'x' }, recipient: { chat_id: '777' }, sender: { user_id: '123456789' } },
   }
   const runs = []
   const staged = []

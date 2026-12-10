@@ -1,11 +1,12 @@
 name: ci
 
-# Полный прогон тестов: до 0.13.10 CI гонял один файл (tests/maxbot.test.mjs),
-# поэтому половина набора (лидер, журнал, опрос, восстановление) не проверялась
-# вообще. Станция работает на Node 24 — ей и проверяем.
+# Полный прогон: синтаксис точки входа и клиента, весь набор тестов, сканер
+# секретов и проверка состава npm-пакета.
 on:
   push:
     branches: [main]
+  pull_request:
+
 jobs:
   test:
     runs-on: ubuntu-latest
@@ -14,19 +15,23 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '24'
-      - name: Синтаксис точки входа
-        run: node --check index.js
+      - name: Синтаксис
+        run: node --check index.js client.js lib/*.mjs
       - name: Все тесты
         run: node --test tests/*.test.mjs
-      - name: Пакет несёт lib/ (иначе ERR_MODULE_NOT_FOUND у получателя)
+      - name: Секреты
+        run: python3 scripts/repo_secret_scan.py .
+      - name: Пакет несёт client.js, locale/ и lib/
         run: |
           npm pack --dry-run --json > /tmp/pack.json
           python3 - <<'PY'
           import json
           files = {f["path"] for f in json.load(open("/tmp/pack.json"))[0]["files"]}
-          need = {"lib/lease.mjs", "lib/journal.mjs", "lib/poller.mjs", "lib/state.mjs"}
+          need = {"client.js", "index.js", "lib/lease.mjs", "lib/journal.mjs", "lib/poller.mjs", "lib/state.mjs", "lib/config.mjs"}
           missing = sorted(need - files)
           if missing:
               raise SystemExit(f"в пакете нет: {missing}")
-          print(f"lib/: {len([f for f in files if f.startswith('lib/')])} файлов")
+          if not any(f.startswith("locale/") for f in files):
+              raise SystemExit("в пакете нет locale/")
+          print(f"lib/: {len([f for f in files if f.startswith('lib/')])}, locale/: {len([f for f in files if f.startswith('locale/')])}")
           PY

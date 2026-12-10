@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "MAX bot settings",
+    "description": "MAX ↔ DSH bridge: transport, connection, thread working directory, and access. The form lives on the plugin page."
+  }
+}

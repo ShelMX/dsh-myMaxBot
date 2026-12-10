@@ -1,3 +1,17 @@
 node_modules/
 *.log
 .DS_Store
+
+# состояние и артефакты локальных прогонов
+.env
+.env.local
+tmp/
+dist/
+build/
+outbox/
+state.json
+mcp.log
+bot.log
+trace.jsonl
+__pycache__/
+*.pyc

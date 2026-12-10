@@ -83,7 +83,7 @@ test('плагин против fake-MAX: одно сообщение, одна 
     message: {
       body: { mid: 'mid.plugin', text: 'привет' },
       recipient: { chat_id: '777' },
-      sender: { user_id: '6049403', name: 'Владелец' },
+      sender: { user_id: '123456789', name: 'Владелец' },
     },
   }
   server.enqueue(update)
@@ -97,7 +97,7 @@ test('плагин против fake-MAX: одно сообщение, одна 
       apiUrl: server.url,
       connection: 'test',
       cwd: dir,
-      allowed: '6049403',
+      allowed: '123456789',
       pollTimeout: 2,
       // MCP-проба не должна идти к живому коннектору: закрытый порт — сразу false.
       mcpUrl: 'http://127.0.0.1:9/mcp',
@@ -162,7 +162,7 @@ test('нет каталога ~/.dsh/sessions — бот всё равно от�
     message: {
       body: { mid: 'mid.nohome', text: 'привет' },
       recipient: { chat_id: '778' },
-      sender: { user_id: '6049403', name: 'Владелец' },
+      sender: { user_id: '123456789', name: 'Владелец' },
     },
   })
   const fake = fakeCtx()
@@ -175,7 +175,7 @@ test('нет каталога ~/.dsh/sessions — бот всё равно от�
       apiUrl: server.url,
       connection: 'test',
       cwd: dir,
-      allowed: '6049403',
+      allowed: '123456789',
       pollTimeout: 2,
       mcpUrl: 'http://127.0.0.1:9/mcp',
       mcpTimeoutMs: 1000,
@@ -208,7 +208,7 @@ test('state падает в ожидании хода — один WARN на с�
     message: {
       body: { mid: 'mid.statefail', text: 'привет' },
       recipient: { chat_id: '779' },
-      sender: { user_id: '6049403', name: 'Владелец' },
+      sender: { user_id: '123456789', name: 'Владелец' },
     },
   })
   const fake = fakeCtx()
@@ -235,7 +235,7 @@ test('state падает в ожидании хода — один WARN на с�
       apiUrl: server.url,
       connection: 'test',
       cwd: dir,
-      allowed: '6049403',
+      allowed: '123456789',
       pollTimeout: 2,
       mcpUrl: 'http://127.0.0.1:9/mcp',
       mcpTimeoutMs: 1000,
@@ -268,7 +268,7 @@ function callbackUpdate(payload, callbackId) {
     update_type: 'message_callback',
     callback: {
       callback_id: callbackId,
-      user: { user_id: 6049403, name: 'Владелец' },
+      user: { user_id: 123456789, name: 'Владелец' },
       payload,
       message: { recipient: { chat_id: '777' }, body: { mid: 'mid.callback' } },
     },
@@ -290,7 +290,7 @@ async function withPlugin(fn) {
     apiUrl: server.url,
     connection: 'test',
     cwd: dir,
-    allowed: '6049403',
+    allowed: '123456789',
     pollTimeout: 1,
     mcpUrl: 'http://127.0.0.1:9/mcp',
     mcpTimeoutMs: 1000,

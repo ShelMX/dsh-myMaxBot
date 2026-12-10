@@ -106,7 +106,7 @@ test('buttons: лимиты ряда, пустой текст и неизвес�
 
 test('config: пустой allowed падает на дефолт, числа приводятся', () => {
   const cfg = settingsOf({ allowed: ' , ', pollTimeout: '25' })
-  assert.deepEqual(cfg.allowed, ['6049403'])
+  assert.deepEqual(cfg.allowed, ['123456789'])
   assert.equal(cfg.pollTimeout, 25)
 })
 
@@ -151,9 +151,9 @@ test('каталог: по одной кнопке в ряду и не боль�
 })
 
 test('пути — в моноширинный, код не трогаем', () => {
-  assert.equal(monospacePaths('файл /home/user/dsh-test/a.py готов'), 'файл `/home/user/dsh-test/a.py` готов')
-  assert.equal(monospacePaths('уже ` /home/user/x ` внутри'), 'уже ` /home/user/x ` внутри')
-  assert.equal(monospacePaths('путь /home/user/a.py,'), 'путь `/home/user/a.py`,')
+  assert.equal(monospacePaths('файл /srv/app/a.py готов'), 'файл `/srv/app/a.py` готов')
+  assert.equal(monospacePaths('уже ` /srv/x ` внутри'), 'уже ` /srv/x ` внутри')
+  assert.equal(monospacePaths('путь /srv/app/a.py,'), 'путь `/srv/app/a.py`,')
   assert.equal(monospacePaths('домашний ~/.dsh/maxbot/bot.log'), 'домашний `~/.dsh/maxbot/bot.log`')
 })
 

@@ -48,7 +48,7 @@ function setupPoller({ transport, now, journal = fakeJournal(), opts = {} }) {
   const update = {
     update_type: 'message_created',
     timestamp: 1,
-    message: { body: { mid: 'mid.wake' }, recipient: { chat_id: '777' }, sender: { user_id: '6049403' } },
+    message: { body: { mid: 'mid.wake' }, recipient: { chat_id: '777' }, sender: { user_id: '123456789' } },
   }
   const poller = createPoller({
     transport,
@@ -155,7 +155,7 @@ test('12. скачок часов +6 ч: wake:detected, первый же опр
   const update = {
     update_type: 'message_created',
     timestamp: 2,
-    message: { body: { mid: 'mid.wake2' }, recipient: { chat_id: '777' }, sender: { user_id: '6049403' } },
+    message: { body: { mid: 'mid.wake2' }, recipient: { chat_id: '777' }, sender: { user_id: '123456789' } },
   }
   const transport = {
     getUpdates: async () => {
@@ -175,7 +175,7 @@ test('12. скачок часов +6 ч: wake:detected, первый же опр
   })
   poller.start()
   await waitUntil(() => poller.status().lastPollOkAt > 0)
-  // Мак спал шесть часов: тик сторожа/цикла отстал на 21 600 000 мс.
+  // Машина спала шесть часов: тик сторожа/цикла отстал на 21 600 000 мс.
   clock += 6 * 60 * 60 * 1000
   phase = 'second'
   await waitUntil(() => delivered.length > 0 && events.some((item) => item.event === 'wake.detected'))
@@ -193,7 +193,7 @@ test('13. коннектор недоступен на старте: conn:wait �
   const update = {
     update_type: 'message_created',
     timestamp: 3,
-    message: { body: { mid: 'mid.conn' }, recipient: { chat_id: '777' }, sender: { user_id: '6049403' } },
+    message: { body: { mid: 'mid.conn' }, recipient: { chat_id: '777' }, sender: { user_id: '123456789' } },
   }
   let handed = false
   const transport = {
@@ -234,7 +234,7 @@ test('14. добор после паузы >5 мин: 3 последних, ос
       message: {
         body: { mid: `mid.g${index}` },
         recipient: { chat_id: '777' },
-        sender: { user_id: '6049403' },
+        sender: { user_id: '123456789' },
       },
     }))
     const delivered = []
@@ -327,7 +327,7 @@ test('16. длинный ход 90 с — не пробуждение; наст�
   const update = {
     update_type: 'message_created',
     timestamp: 4,
-    message: { body: { mid: 'mid.long' }, recipient: { chat_id: '777' }, sender: { user_id: '6049403' } },
+    message: { body: { mid: 'mid.long' }, recipient: { chat_id: '777' }, sender: { user_id: '123456789' } },
   }
   const transport = {
     getUpdates: async () => {

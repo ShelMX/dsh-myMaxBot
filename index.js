@@ -1,5 +1,5 @@
 /**
- * MAX-бот: мост между мессенджером MAX и тредом Агента на станции.
+ * MAX-бот: мост между мессенджером MAX и тредом Агента на сервере.
  *
  * Плагин не держит секретов: с MAX он говорит через реестр коннектов
  * (`conn-api` на 127.0.0.1:8010, операция `max-bots.*`), поэтому токен бота
@@ -7,7 +7,7 @@
  *
  * Что делает:
  *   - long polling `get_updates`; сообщения из белого списка попадают в один
- *     и тот же тред станции (сессию DSH), ответ Агента уходит обратно в MAX;
+ *     и тот же тред сервера (сессию DSH), ответ Агента уходит обратно в MAX;
  *   - входящее форматирование MAX (`body.markup`) превращается в markdown;
  *   - слэш-команды `/compress`, `/subagent`, `/plan`, `/goal`, `/help` —
  *     короткие инструкции Агенту в том же треде;
@@ -20,7 +20,7 @@
  * переживает отсутствие каталогов и пустые строки.
  */
 
-import { readFile, writeFile, mkdir } from 'node:fs/promises'
+import { readFile, readdir, writeFile, mkdir } from 'node:fs/promises'
 import { spawn } from 'node:child_process'
 import readline from 'node:readline'
 import os from 'node:os'
@@ -33,6 +33,21 @@ import { createLease } from './lib/lease.mjs'
 import { createPoller } from './lib/poller.mjs'
 import { advanceMarker, createStateStore } from './lib/state.mjs'
 import { createTrace } from './lib/trace.mjs'
+import {
+  DEFAULTS,
+  canAdmin,
+  canWrite,
+  contextOverflowInfo,
+  contextOverflowNotice,
+  isAdminCommand,
+  isContextOverflow,
+  threadTitle,
+  transportPlan,
+  settingsOf,
+  validateSettings,
+} from './lib/config.mjs'
+import { API_PATH, createSettingsApi, toHttpHandler } from './lib/settings-api.mjs'
+import { createMcpTransport } from './lib/mcp.mjs'
 
 /** Версия плагина: одна на package.json, README и стартовую строку лога. */
 const VERSION = (() => {
@@ -46,24 +61,12 @@ const VERSION = (() => {
 export const name = 'max-bot'
 export const inject = ['sessionController', 'tools', 'systemPrompt']
 
-const DEFAULTS = {
-  connection: 'LuckAI',
-  apiUrl: 'http://127.0.0.1:8010',
-  tokenFile: '~/.dsh/conn/api-token',
-  stateDir: '~/.dsh/maxbot',
-  mcpUrl: 'http://127.0.0.1:8090/mcp',
-  mcpTimeoutMs: 8_000,
-  cwd: '/home/user/dsh-test',
-  workspaceId: '',
-  sessionId: '',
-  allowed: '6049403',
-  pollTimeout: 20,
-  replyTimeoutMs: 900000,
-  maxChunk: 3500,
-}
+
+/** Конфиг и валидация живут в `lib/config.mjs`; здесь — только использование. */
+export { DEFAULTS, settingsOf, validateSettings, isAdminCommand, canWrite, canAdmin }
 
 const HELP = [
-  'Я LuckAI — мост в тред Агента на станции.',
+  'Я LuckAI — мост в тред Агента на сервере.',
   '',
   'Пишите обычным текстом — сообщение уйдёт Агенту, ответ вернётся сюда.',
   'Можно нажать «/» — MAX покажет команды бота в подсказке.',
@@ -129,27 +132,6 @@ export function normalizeButtons(rows) {
       return { type, text, payload: String(button?.payload ?? text) }
     })
   })
-}
-
-export function settingsOf(raw) {
-  const config = raw && typeof raw === 'object' ? raw : {}
-  const out = { ...DEFAULTS }
-  for (const key of Object.keys(DEFAULTS)) {
-    const value = config[key]
-    if (value === undefined || value === null || value === '') continue
-    out[key] = typeof DEFAULTS[key] === 'number' ? Number(value) : String(value)
-  }
-  const allowed = out.allowed.split(',').map(s => s.trim()).filter(Boolean)
-  return {
-    ...out,
-    allowed: allowed.length ? allowed : DEFAULTS.allowed.split(','),
-    stateDir: out.stateDir.replace(/^~/, os.homedir()),
-    tokenFile: out.tokenFile.replace(/^~/, os.homedir()),
-    pollTimeout: Number.isFinite(out.pollTimeout) && out.pollTimeout > 0 ? out.pollTimeout : DEFAULTS.pollTimeout,
-    replyTimeoutMs: Number.isFinite(out.replyTimeoutMs) && out.replyTimeoutMs > 0 ? out.replyTimeoutMs : DEFAULTS.replyTimeoutMs,
-    maxChunk: Number.isFinite(out.maxChunk) && out.maxChunk > 200 ? out.maxChunk : DEFAULTS.maxChunk,
-    mcpTimeoutMs: Number.isFinite(out.mcpTimeoutMs) && out.mcpTimeoutMs > 500 ? out.mcpTimeoutMs : DEFAULTS.mcpTimeoutMs,
-  }
 }
 
 /** Файлы, объявленные в событиях хода: `present` и картинки в сообщениях. */
@@ -728,6 +710,15 @@ export function apply(ctx, rawConfig) {
     ctx.logger?.error?.(`[max-bot] ${message}`, extra ?? '')
   }
 
+  // MCP-транспорт: токен читается на каждый запрос, 401/403 даёт один WARN.
+  const mcp = createMcpTransport({
+    url: cfg.mcpUrl,
+    tokenFile: cfg.tokenFile,
+    timeoutMs: cfg.mcpTimeoutMs,
+    mode: cfg.transport,
+    logger: { warn, info: log },
+  })
+
   const statePath = path.join(cfg.stateDir, 'state.json')
 
   /**
@@ -754,7 +745,7 @@ export function apply(ctx, rawConfig) {
   const denied = new Set()
   /** Запросы согласования: id → { op, params }, ожидающие «Подтвердить» в MAX. */
   const pendingApprovals = new Map()
-  let state = { marker: null, sessionId: cfg.sessionId || '', chatId: '', model: '', commandsRev: '', bound: {} }
+  let state = { marker: null, sessionId: cfg.sessionId || '', chatId: '', chats: {}, chatsInitialized: false, model: '', commandsRev: '', bound: {} }
   /** Признак вождя: state.json пишет только он, квитанции и маркер — тоже. */
   let leaderHeld = false
 
@@ -786,8 +777,92 @@ export function apply(ctx, rawConfig) {
     onError: (error) => warn('state: не записал', String(error)),
   })
 
+  /* --------------------------------------------------------------- */
+  /* Страница настроек: Host-маршруты `/plugin/maxbot/api/*`           */
+  /* --------------------------------------------------------------- */
+
+  /**
+   * Строка профиля читается только в handler'е, а не в `apply`: иначе
+   * boot-проба со стабом `fiber: {}` и профили без entry падали бы на старте.
+   */
+  function entryNow() {
+    let entry
+    try {
+      entry = ctx.fiber?.entry
+    } catch {
+      entry = undefined
+    }
+    if (!entry) {
+      try {
+        const editor = ctx.get?.('configEditor')
+        const rows = typeof editor?.entries === 'function' ? editor.entries() : []
+        entry = rows.find(row => row?.options?.id === 'max-bot')
+          ?? rows.find(row => row?.options?.name === 'dsh-myMaxBot')
+      } catch {
+        entry = undefined
+      }
+    }
+    return entry
+  }
+
+  function editorNow() {
+    try {
+      return ctx.get?.('configEditor')
+    } catch {
+      return undefined
+    }
+  }
+
+  const settingsApi = createSettingsApi({
+    settingsOf,
+    getEntry: entryNow,
+    getEditor: editorNow,
+    getOrigin: () => currentServer?.getOrigin?.(),
+    getRaw: () => entryNow()?.options?.config ?? rawConfig,
+    listWorkspaces: readWorkspaces,
+    createThreads: createThreadsForUsers,
+    version: VERSION,
+    logger: { warn, info: log },
+  })
+  let currentServer = null
+  let disposeRoutes = () => {}
+  const mountRoutes = (server) => {
+    if (!server || typeof server.register !== 'function') return
+    disposeRoutes()
+    currentServer = server
+    const disposers = []
+    try {
+      disposers.push(server.register({
+        kind: 'prefix',
+        path: API_PATH,
+        handler: toHttpHandler(settingsApi),
+      }))
+      log(`настройки: ${API_PATH} смонтированы`)
+    } catch (error) {
+      warn('настройки: маршрут не зарегистрирован', String(error?.message ?? error))
+    }
+    disposeRoutes = () => {
+      for (const dispose of disposers) {
+        try { dispose() } catch { /* повторная выгрузка не бросает */ }
+      }
+      if (currentServer === server) currentServer = null
+    }
+  }
+  ctx.effect(() => () => disposeRoutes(), 'maxbot: settings routes')
+  try {
+    if (typeof ctx.inject === 'function') {
+      ctx.inject(['webServer'], (injected) => mountRoutes(injected?.webServer))
+    } else {
+      mountRoutes(ctx.get?.('webServer'))
+    }
+  } catch (error) {
+    warn('настройки: webServer недоступен, маршруты не подняты', String(error?.message ?? error))
+  }
+
+  let stateLoaded = false
   async function loadState() {
     const loaded = await stateStore.load()
+    stateLoaded = true
     if (!loaded) return
     if (Number.isFinite(loaded.marker)) state.marker = loaded.marker
     if (typeof loaded.sessionId === 'string' && loaded.sessionId) state.sessionId = loaded.sessionId
@@ -795,6 +870,28 @@ export function apply(ctx, rawConfig) {
     if (typeof loaded.model === 'string') state.model = loaded.model
     if (typeof loaded.commandsRev === 'string') state.commandsRev = loaded.commandsRev
     if (loaded.bound && typeof loaded.bound === 'object') state.bound = { ...(state.bound ?? {}), ...loaded.bound }
+    if (loaded.chats && typeof loaded.chats === 'object' && !Array.isArray(loaded.chats)) {
+      const chats = {}
+      for (const [chatId, sessionId] of Object.entries(loaded.chats)) {
+        if (typeof chatId === 'string' && chatId && typeof sessionId === 'string' && sessionId) chats[chatId] = sessionId
+      }
+      state.chats = { ...(state.chats ?? {}), ...chats }
+    }
+    state.chatsInitialized = Boolean(loaded.chatsInitialized)
+    // Миграция 0.14: старый единственный тред владельца продолжает работать,
+    // привязанный к последнему чату. Один раз: флаг переживает `/rethread`.
+    // Повторная загрузка до получения замка видит карту в памяти и дописывает
+    // флаг, когда `saveState()` уже имеет право писать.
+    if (!state.chatsInitialized) {
+      if (!Object.keys(state.chats ?? {}).length && state.chatId && state.sessionId) {
+        state.chats = { [state.chatId]: state.sessionId }
+        log(`миграция: чат ${state.chatId} → тред ${state.sessionId}`)
+      }
+      if (Object.keys(state.chats ?? {}).length) {
+        state.chatsInitialized = true
+        await saveState()
+      }
+    }
   }
 
   /**
@@ -817,27 +914,41 @@ export function apply(ctx, rawConfig) {
     // Отправку в чат MCP-клиенту не показываем (CONN_MCP_HIDE на сервере): доставкой
     // занимается бот, а агенту этот инструмент только мешает — он зовёт его вместо ответа.
     const hidden = Array.isArray(cfg.mcpHidden) ? cfg.mcpHidden : ['send_message', 'send_media', 'get_updates']
-    if (tool && !hidden.includes(op) && await mcpReady()) {
-      try {
-        const args = { connection: cfg.connection }
-        for (const [key, value] of Object.entries(params)) {
-          if (value === undefined) continue
-          args[key] = typeof value === 'string' ? value : JSON.stringify(value)
+    const plan = transportPlan(cfg, op, tool, hidden)
+    if (plan.via === 'mcp') {
+      const ready = await mcp.ready()
+      if (ready) {
+        try {
+          const args = { connection: cfg.connection }
+          for (const [key, value] of Object.entries(params)) {
+            if (value === undefined) continue
+            args[key] = typeof value === 'string' ? value : JSON.stringify(value)
+          }
+          // Долгий опрос не режем клиентским таймаутом: сервер держит его до pollTimeout.
+          const timeoutMs = op === 'get_updates' ? cfg.pollTimeout * 1000 + 15_000 : cfg.mcpTimeoutMs
+          const result = await mcp.call(tool, args, { timeoutMs, signal: options.signal, deadline: withDeadline })
+          if (result?.ok === false) throw Object.assign(new Error(`mcp ${op}: ${String(result.text ?? '').slice(0, 160)}`), { payload: result })
+          logCall(op, 'mcp', true, Date.now() - started)
+          return result
+        } catch (error) {
+          const authRejected = error?.code === 'mcp-auth'
+          const noToken = error?.code === 'mcp-no-token'
+          if (!authRejected && !noToken) mcp.noteFailure()
+          logCall(op, 'mcp', false, Date.now() - started, `${String(error).slice(0, 110)}`)
+          if (plan.required && !noToken) {
+            // transport=mcp: тихого отката нет — причина уходит вызывающему и в журнал.
+            throw new Error(authRejected
+              ? 'mcp обязателен (transport=mcp): токен не принят (HTTP 401/403) — проверьте tokenFile'
+              : `mcp обязателен (transport=mcp): ${String(error?.message ?? error).slice(0, 200)}`)
+          }
+          if (!authRejected && !noToken) warn('mcp: вызов не прошёл, иду напрямую', String(error).slice(0, 120))
         }
-        // Долгий опрос не режем клиентским таймаутом: сервер держит его до pollTimeout.
-        const timeoutMs = op === 'get_updates' ? cfg.pollTimeout * 1000 + 15_000 : cfg.mcpTimeoutMs
-        const result = await mcpCall(tool, args, timeoutMs, options.signal)
-        if (result?.ok === false) throw Object.assign(new Error(`mcp ${op}: ${String(result.text ?? '').slice(0, 160)}`), { payload: result })
-        mcpFails = 0
-        logCall(op, 'mcp', true, Date.now() - started)
-        return result
-      } catch (error) {
-        // MCP выпал на один вызов — этот идём напрямую. Отключаем MCP совсем только
-        // после трёх сбоев подряд: единичный таймаут не повод терять единый вход.
-        mcpFails += 1
-        if (mcpFails >= 3) mcpProbe = false
-        logCall(op, 'mcp', false, Date.now() - started, `${String(error).slice(0, 110)} (подряд ${mcpFails})`)
-        warn('mcp: вызов не прошёл, иду напрямую', String(error).slice(0, 120))
+      } else if (plan.required && mcp.reason !== 'token') {
+        // Нет токена — по контракту идём напрямую (WARN уже один раз в mcp.mjs).
+        // 401/403 — не молчаливый откат: внятная причина и один WARN на серию.
+        throw new Error(mcp.reason === 'auth'
+          ? 'mcp обязателен (transport=mcp): токен не принят (HTTP 401/403) — проверьте tokenFile'
+          : `mcp обязателен (transport=mcp), ${cfg.mcpUrl} не отвечает`)
       }
     }
     const token = (await readFile(cfg.tokenFile, 'utf8')).trim()
@@ -908,39 +1019,6 @@ export function apply(ctx, rawConfig) {
   }
 
   /** Отправить одно сообщение и вернуть его mid (нужно, чтобы потом заменить текст ответом). */
-  /** JSON-RPC к MCP-серверу коннектора. Возвращает распакованный результат операции. */
-  async function mcpCall(tool, args, timeoutMs = cfg.mcpTimeoutMs, signal) {
-    const response = await fetch(cfg.mcpUrl, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json', accept: 'application/json' },
-      body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcSeq, method: 'tools/call', params: { name: tool, arguments: args } }),
-      signal: withDeadline(signal, timeoutMs),
-    })
-    const payload = await response.json().catch(() => ({}))
-    if (!response.ok) throw new Error(`mcp HTTP ${response.status}`)
-    if (payload?.error) throw new Error(`mcp ${tool}: ${String(payload.error.message ?? '').slice(0, 160)}`)
-    const text = payload?.result?.content?.[0]?.text
-    return text ? JSON.parse(text) : {}
-  }
-
-  /** Жив ли MCP: одна проба на жизнь плагина (2 с), дальше по факту вызова. */
-  async function mcpReady() {
-    if (mcpProbe !== null) return mcpProbe
-    try {
-      const response = await fetch(cfg.mcpUrl, {
-        method: 'POST',
-        headers: { 'content-type': 'application/json' },
-        body: JSON.stringify({ jsonrpc: '2.0', id: ++rpcSeq, method: 'tools/list' }),
-        signal: AbortSignal.timeout(cfg.mcpTimeoutMs),
-      })
-      mcpProbe = response.ok
-    } catch {
-      mcpProbe = false
-    }
-    log(`транспорт: ${mcpProbe ? 'mcp' : 'direct'} (${cfg.mcpUrl})`)
-    return mcpProbe
-  }
-
   /** Журнал вызовов: одна строка на вызов, без «пачек» — по нему видно, чем шёл каждый. */
   function logCall(op, via, ok, ms, note = '') {
     const line = `${new Date().toISOString()} ${via} ${op} ${ok ? 'ok' : 'fail'} ${ms}ms${note ? ` ${note}` : ''}\n`
@@ -1099,8 +1177,8 @@ export function apply(ctx, rawConfig) {
     return ctx.sessionController.modelCatalog()
   }
 
-  async function selectThreadModel(provider, model) {
-    const sessionId = await ensureSession()
+  async function selectThreadModel(provider, model, route = {}) {
+    const sessionId = await ensureSession(route)
     const signal = callSignal(30000)
     try {
       const result = await ctx.sessionController.selectModel({ sessionId, provider, model }, signal.signal)
@@ -1121,12 +1199,18 @@ export function apply(ctx, rawConfig) {
     }
   }
 
-/** Тред станции: настроенный, ранее созданный или новый — и он же дальше. */
+  /**
+   * Тред сервера: у каждого чата MAX свой. `state.chats[chatId]` — карта
+   * чат → сессия; старый `state.sessionId` остаётся указателем последнего
+   * треда и мигрируется в карту при первом старте.
+   */
   /** Воркспейс по пути: сессия без workspaceId попадает в «Ungrouped». */
-  async function workspaceIdFor(cwd) {
-    if (cfg.workspaceId) return cfg.workspaceId
+  async function workspaceIdFor(cwd, settings = cfg) {
+    // Явный выбор формы «Ungrouped» (пустой workspaceId) отключает автоопределение.
+    if (settings.workspaceIdExplicit && !settings.workspaceId) return ''
+    if (settings.workspaceId) return settings.workspaceId
     try {
-      const raw = await readFile(path.join(path.dirname(cfg.stateDir), 'storages', 'workspace.json'), 'utf8')
+      const raw = await readFile(path.join(path.dirname(settings.stateDir), 'storages', 'workspace.json'), 'utf8')
       const data = JSON.parse(raw)
       const tables = data?.tables ?? data
       const workspaces = tables?.workspaces ?? {}
@@ -1139,8 +1223,54 @@ export function apply(ctx, rawConfig) {
     return ''
   }
 
-  async function ensureSession() {
-    for (const id of [state.sessionId, cfg.sessionId].filter(Boolean)) {
+  /** Имя треда по маске; `user` — sender.name из MAX, иначе user_id. */
+  function titleForSession(route, settings = cfg) {
+    return threadTitle(settings.threadMask, {
+      user: route?.name,
+      userId: route?.userId,
+      bot: settings.connection,
+    })
+  }
+
+  /** Новый тред: создать, назвать по маске, записать в карту чата и `bound`. */
+  async function createThread(route = {}, settings = cfg) {
+    const chatId = String(route.chatId ?? state.chatId ?? '')
+    const workspaceId = await workspaceIdFor(settings.cwd, settings)
+    // Ядро принимает либо workspaceId, либо cwd: передать оба — отказ.
+    const created = await ctx.sessionController.create(
+      workspaceId ? { workspaceId } : { cwd: settings.cwd },
+    )
+    state.chatsInitialized = true
+    if (chatId) {
+      state.chats = { ...(state.chats ?? {}), [chatId]: created.sessionId }
+      state.bound = {
+        ...(state.bound ?? {}),
+        [created.sessionId]: { chat_id: chatId, bound_at: new Date().toISOString() },
+      }
+    }
+    state.sessionId = created.sessionId
+    await saveState()
+    try {
+      await ctx.sessionController.rename({ sessionId: created.sessionId, title: titleForSession({ ...route, chatId }, settings) })
+    } catch (error) {
+      warn('rename: не переименовал тред', String(error))
+    }
+    log(`тред создан: ${created.sessionId} (чат ${chatId || '?'})`)
+    return created.sessionId
+  }
+
+  /**
+   * Тред этого чата: карта → конфиг `sessionId` → новый. Чужой `state.sessionId`
+   * другому чату не отдаётся: у каждого пользователя свой тред.
+   */
+  async function ensureSession(route = {}) {
+    const chatId = String(route.chatId ?? state.chatId ?? '')
+    const mapped = chatId ? state.chats?.[chatId] : ''
+    const candidates = []
+    if (mapped) candidates.push(mapped)
+    else if (!chatId && state.sessionId) candidates.push(state.sessionId)
+    if (cfg.sessionId) candidates.push(cfg.sessionId)
+    for (const id of candidates.filter(Boolean)) {
       try {
         const probe = callSignal(15000)
         let view
@@ -1150,9 +1280,15 @@ export function apply(ctx, rawConfig) {
           probe.done()
         }
         if (view && typeof view.cursor === 'number') {
+          if (chatId && state.chats?.[chatId] !== id) {
+            state.chats = { ...(state.chats ?? {}), [chatId]: id }
+          }
           state.sessionId = id
           if (!state.bound?.[id]) {
-            state.bound = { ...(state.bound ?? {}), [id]: { chat_id: state.chatId ?? '', bound_at: new Date().toISOString() } }
+            state.bound = {
+              ...(state.bound ?? {}),
+              [id]: { chat_id: chatId, bound_at: new Date().toISOString() },
+            }
             await saveState()
           }
           return id
@@ -1161,21 +1297,93 @@ export function apply(ctx, rawConfig) {
         /* сессии нет — пробуем следующий путь */
       }
     }
-    const workspaceId = await workspaceIdFor(cfg.cwd)
-    // Ядро принимает либо workspaceId, либо cwd: передать оба — отказ.
-    const created = await ctx.sessionController.create(
-      workspaceId ? { workspaceId } : { cwd: cfg.cwd },
-    )
-    state.sessionId = created.sessionId
-    state.bound = { ...(state.bound ?? {}), [created.sessionId]: { chat_id: state.chatId ?? '', bound_at: new Date().toISOString() } }
-    await saveState()
+    return createThread({ ...route, chatId })
+  }
+
+  /** Список воркспейсов профиля для выбора в форме (id + имя + путь). */
+  async function readWorkspaces() {
+    const rows = []
     try {
-      await ctx.sessionController.rename({ sessionId: created.sessionId, title: `MAX · ${cfg.connection}` })
+      const raw = await readFile(path.join(path.dirname(cfg.stateDir), 'storages', 'workspace.json'), 'utf8')
+      const data = JSON.parse(raw)
+      const tables = data?.tables ?? data
+      for (const [id, workspace] of Object.entries(tables?.workspaces ?? {})) {
+        rows.push({
+          id,
+          title: String(workspace?.title ?? workspace?.name ?? workspace?.path ?? id),
+          path: String(workspace?.path ?? ''),
+        })
+      }
     } catch (error) {
-      warn('rename: не переименовал тред', String(error))
+      if (error?.code !== 'ENOENT') warn('воркспейсы: реестр не прочитал', String(error))
     }
-    log(`тред создан: ${created.sessionId}`)
-    return created.sessionId
+    return rows.sort((a, b) => a.title.localeCompare(b.title, 'ru'))
+  }
+
+  /** Последний известный chatId/имя пользователя из журнала (включая отказы). */
+  async function journalChats() {
+    const dir = path.join(cfg.stateDir, 'journal')
+    const known = new Map()
+    let files = []
+    try {
+      files = await readdir(dir)
+    } catch {
+      return known
+    }
+    for (const name of files) {
+      if (!name.endsWith('.json')) continue
+      try {
+        const record = JSON.parse(await readFile(path.join(dir, name), 'utf8'))
+        const update = record?.update ?? {}
+        const message = update.message ?? {}
+        const callback = update.callback ?? {}
+        const user = message.sender ?? callback.user ?? {}
+        if (user?.is_bot) continue
+        const userId = String(user?.user_id ?? '').trim()
+        const chatId = String(message?.recipient?.chat_id ?? callback?.message?.recipient?.chat_id ?? '').trim()
+        if (!userId || !chatId) continue
+        const nameOf = String(user?.name || [user?.first_name, user?.last_name].filter(Boolean).join(' ') || '').trim()
+        const at = Number(record?.at ?? update?.timestamp ?? 0)
+        const previous = known.get(userId)
+        if (!previous || at >= previous.at) known.set(userId, { chatId, name: nameOf, at })
+      } catch {
+        /* битая запись журнала не мешает остальным */
+      }
+    }
+    return known
+  }
+
+  /**
+   * Сохранение настроек: для новых адресатов с известным chatId создать тред
+   * сразу. Без записи в журнале тред появится при первом сообщении.
+   */
+  async function createThreadsForUsers({ userIds, config }) {
+    const proposed = settingsOf(config)
+    const known = await journalChats()
+    const created = []
+    const used = new Set()
+    let pending = 0
+    for (const userId of userIds ?? []) {
+      const hit = known.get(String(userId))
+      if (!hit) {
+        pending += 1
+        continue
+      }
+      // У чата уже есть тред (например, id убирали и вернули) — создавать нечего.
+      if (used.has(hit.chatId) || state.chats?.[hit.chatId]) continue
+      used.add(hit.chatId)
+      try {
+        const sessionId = await createThread(
+          { chatId: hit.chatId, userId: String(userId), name: hit.name },
+          proposed,
+        )
+        created.push({ userId: String(userId), chatId: hit.chatId, sessionId })
+      } catch (error) {
+        pending += 1
+        warn(`треды: не создал для ${userId}`, String(error?.message ?? error))
+      }
+    }
+    return { created, pending }
   }
 
   async function answerInSession(sessionId, text, options = {}) {
@@ -1187,7 +1395,7 @@ export function apply(ctx, rawConfig) {
       readBefore.done()
     }
 
-    // Выбор модели живёт в живом агенте: после холодного старта (рестарт станции,
+    // Выбор модели живёт в живом агенте: после холодного старта (рестарт сервера,
     // выгрузка сессии) он сбрасывается на модель из сессии. Поэтому перед каждым
     // ходом возвращаем сохранённый выбор — иначе /model «срабатывает» только до
     // первого перезапуска.
@@ -1384,12 +1592,20 @@ export function apply(ctx, rawConfig) {
   }
 
   async function handleText(chatId, userId, name, text, replyTo, delivery, buttonMid = '') {
-    if (!cfg.allowed.includes(String(userId))) {
+    if (!canWrite(cfg, userId)) {
       if (!denied.has(String(userId))) {
         denied.add(String(userId))
         warn(`доступ: посторонний ${userId} (${name ?? '?'})`, chatId)
         await send(chatId, 'Этот диалог не авторизован: вы не в белом списке бота.').catch(() => {})
       }
+      return
+    }
+    // `owner` задан → админские команды только ему. Пусто → как сегодня: их
+    // может любой из белого списка (owner выводится из `allowed` только когда
+    // там ровно один адресат, и тогда поведение не меняется).
+    if (cfg.ownerId && isAdminCommand(text) && !canAdmin(cfg, userId)) {
+      warn(`доступ: админ-команда от не-владельца ${userId}`, chatId)
+      await send(chatId, 'Эта команда доступна только владельцу бота.').catch(() => {})
       return
     }
     const approvalAsk = /^(approve|deny):([\w-]+)$/.exec(String(text ?? '').trim())
@@ -1468,16 +1684,20 @@ export function apply(ctx, rawConfig) {
     if (command.kind === 'rethread') {
       try {
         await typing(chatId)
-        const workspaceId = await workspaceIdFor(cfg.cwd)
-        const created = await ctx.sessionController.create(
-          workspaceId ? { workspaceId } : { cwd: cfg.cwd },
-        )
-        state.sessionId = created.sessionId
-        await saveState()
-        await ctx.sessionController.rename({ sessionId: created.sessionId, title: `MAX · ${cfg.connection}` }).catch(() => {})
-        await send(chatId, `Новый тред: ${created.sessionId}\n${workspaceId ? `воркспейс ${workspaceId}` : 'воркспейс не найден — попадёт в Ungrouped'}`)
+        const chatKey = String(chatId || state.chatId || '')
+        const previous = chatKey ? state.chats?.[chatKey] : ''
+        if (chatKey && state.chats && Object.hasOwn(state.chats, chatKey)) {
+          const chats = { ...state.chats }
+          delete chats[chatKey]
+          state.chats = chats
+          await saveState()
+        }
+        // Тред создаётся следующим ходом: старый остаётся в DSH, новый получит маску.
+        await send(chatId, previous
+          ? `Новый тред будет создан следующим сообщением. Старый остался: ${previous}`
+          : 'Новый тред будет создан следующим сообщением.')
       } catch (error) {
-        warn('тред: не пересоздал', String(error))
+        warn('тред: не сбросил', String(error))
         await send(chatId, `Не вышло: ${String(error?.message ?? error).slice(0, 200)}`)
       }
       return
@@ -1514,7 +1734,7 @@ export function apply(ctx, rawConfig) {
       }
       try {
         await typing(chatId)
-        const selected = await selectThreadModel(command.provider, command.model)
+        const selected = await selectThreadModel(command.provider, command.model, { chatId, userId, name })
         await send(chatId, `Модель треда: ${selected.provider}/${selected.model}`)
       } catch (error) {
         warn('модели: не переключил', String(error))
@@ -1540,7 +1760,7 @@ export function apply(ctx, rawConfig) {
       })
       return
     }
-    enqueueTurn(chatId, command.text, replyTo, delivery)
+    enqueueTurn(chatId, command.text, replyTo, delivery, { userId, name })
   }
 
   // ---------------------------------------------------------------------------
@@ -1550,11 +1770,11 @@ export function apply(ctx, rawConfig) {
   let turnSeq = 0
   const chatQueues = new Map() // chatId -> { items: [], busy: false }
 
-  function enqueueTurn(chatId, promptText, replyTo, delivery) {
+  function enqueueTurn(chatId, promptText, replyTo, delivery, route = {}) {
     const key = String(chatId)
     const queue = chatQueues.get(key) ?? { items: [], busy: false }
     chatQueues.set(key, queue)
-    const item = { id: `t${++turnSeq}`, mid: delivery?.mid ?? '', chatId: key, text: promptText, replyTo, ackMid: '', forced: false, cancelled: false, running: false }
+    const item = { id: `t${++turnSeq}`, mid: delivery?.mid ?? '', chatId: key, text: promptText, replyTo, ackMid: '', forced: false, cancelled: false, running: false, userId: String(route.userId ?? ''), userName: String(route.name ?? '') }
     // Ход поставлен в очередь: handleUpdate не должен считать сообщение
     // обработанным сразу после возврата — ответ придёт из runTurn.
     delivery?.markEnqueued?.()
@@ -1606,7 +1826,7 @@ export function apply(ctx, rawConfig) {
         call('edit_message', { message_id: item.ackMid, text: '⏳ форсирую: остановил текущий ход', format: 'markdown', attachments: '[]' }).catch(() => {})
       }
       try {
-        await ctx.sessionController.cancel({ sessionId: await ensureSession() })
+        await ctx.sessionController.cancel({ sessionId: await ensureSession({ chatId: item.chatId, userId: item.userId, name: item.userName }) })
         log(`форсирование: остановил текущий ход ради ${item.id}`)
       } catch (error) {
         warn('форсирование: текущий ход не остановился', String(error))
@@ -1663,6 +1883,16 @@ export function apply(ctx, rawConfig) {
     }
   }
 
+  /** Базовая точка лога на старте хода: без неё старые `present` уедут в новый чат. */
+  async function sessionBaseline(sessionId) {
+    const cached = lastPackSeq.get(sessionId)
+    if (cached !== undefined) return cached
+    const baseline = await pageEvents(sessionId, 0)
+    const seq = baseline.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
+    lastPackSeq.set(sessionId, seq)
+    return seq
+  }
+
   async function runTurn(item) {
     const chatId = item.chatId
     const replyTo = item.replyTo
@@ -1696,7 +1926,7 @@ export function apply(ctx, rawConfig) {
     try {
       let sessionId
       try {
-        sessionId = await ensureSession()
+        sessionId = await ensureSession({ chatId, userId: item.userId, name: item.userName })
       } catch (error) {
         outcome.reason = 'session'
         warn('тред: не создал сессию', String(error))
@@ -1709,15 +1939,41 @@ export function apply(ctx, rawConfig) {
       stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
       // Базовая точка — конец лога на момент старта: иначе после перезапуска бот
       // принял бы всю историю `present` за новый ход и завалил чат старыми файлами.
-      let startedSeq = lastPackSeq.get(sessionId)
-      if (startedSeq === undefined) {
-        const baseline = await pageEvents(sessionId, 0)
-        startedSeq = baseline.reduce((max, record) => Math.max(max, Number(record?.seq ?? 0)), 0)
-        lastPackSeq.set(sessionId, startedSeq)
+      let startedSeq = await sessionBaseline(sessionId)
+      // Переполнение контекста — единственная ошибка, при которой меняем тред.
+      // Ровно одна попытка на исходное сообщение; флаг живёт в этом ходе, не в state.
+      let overflowRetried = false
+      for (;;) {
+        try {
+          // Доставка — только когда агент ЗАВЕРШИЛ ход. Живая отправка на каждый `present`
+          // выносила в чат промежуточные картинки, которые потом переделывались.
+          answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
+          break
+        } catch (error) {
+          if (!isContextOverflow(error) || overflowRetried) throw error
+          overflowRetried = true
+          const info = contextOverflowInfo(error)
+          warn(`ход: контекст переполнен (${info.tokens ?? '?'} при окне ${info.window ?? '?'}) — новый тред`)
+          await send(chatId, contextOverflowNotice(info), replyTo ? { reply_to: replyTo } : {}).catch((notifyError) => {
+            warn('переполнение: уведомление не ушло', String(notifyError))
+          })
+          // Сбрасываем только карту этого чата; `bound` старого треда остаётся,
+          // старый тред живёт в DSH.
+          if (chatId && state.chats && Object.hasOwn(state.chats, chatId)) {
+            const chats = { ...state.chats }
+            delete chats[chatId]
+            state.chats = chats
+            await saveState()
+          }
+          active.delete(sessionId)
+          sessionId = await createThread({ chatId, userId: item.userId, name: item.userName })
+          liveSession = sessionId
+          startedSeq = await sessionBaseline(sessionId)
+          stopFollow()
+          stopFollow = followActivity(sessionId, (text) => { live = text }, startedAt)
+          log(`переполнение: чат ${chatId} переведён в тред ${sessionId}`)
+        }
       }
-      // Доставка — только когда агент ЗАВЕРШИЛ ход. Живая отправка на каждый `present`
-      // выносила в чат промежуточные картинки, которые потом переделывались.
-      answer = await answerInSession(sessionId, item.text, { forced: () => item.forced })
       const queueNow = chatQueues.get(String(chatId))
       const stoppedForForce = queueNow?.forceTarget && queueNow.forceTarget !== item.id
       stopStatus()
@@ -1829,7 +2085,7 @@ export function apply(ctx, rawConfig) {
   async function handleUpdate(update, delivery = {}) {
     // Тред общий на все экземпляры: перед решением «создавать ли» читаем состояние с диска,
     // иначе второе окно создаст второй тред на то же сообщение.
-    if (!state.sessionId) await loadState().catch(() => {})
+    if (!stateLoaded) await loadState().catch(() => {})
     const type = update?.update_type
     if (type === 'message_created') {
       const message = update?.message ?? {}
@@ -1931,8 +2187,6 @@ export function apply(ctx, rawConfig) {
   }
 
   let rpcSeq = 0
-  let mcpProbe = null
-  let mcpFails = 0
 
   const transport = {
     async getUpdates({ marker, signal }) {
@@ -2019,6 +2273,21 @@ export function apply(ctx, rawConfig) {
     }
   })
 
+  /** Чат по сессии агента: инструмент в треде A не должен писать в чат B. */
+  function chatForSession(sessionId) {
+    const id = String(sessionId ?? '')
+    if (!id) return ''
+    for (const [chatId, session] of Object.entries(state.chats ?? {})) {
+      if (session === id) return chatId
+    }
+    return ''
+  }
+
+  function chatOfExec(exec) {
+    const sessionId = exec?.agent?.session?.id ?? exec?.agent?.id ?? ''
+    return chatForSession(sessionId) || String(state.chatId ?? '')
+  }
+
   const unregister = ctx.tools.register({
     name: 'max_send_buttons',
     description: 'Отправить сообщение в MAX с inline-кнопками. buttons — ряды: [[{type, text, payload|url}]], типы callback|message|link|clipboard; до 30 рядов и 7 (3 для link) кнопок в ряду.',
@@ -2045,8 +2314,8 @@ export function apply(ctx, rawConfig) {
         text: value?.error ? `не отправлено: ${value.error}` : `отправлено в ${value?.chat_id ?? '?'}`,
       }],
     },
-    async execute(args) {
-      const chatId = String(args?.chat_id ?? state.chatId ?? '')
+    async execute(args, exec) {
+      const chatId = String(args?.chat_id ?? chatOfExec(exec) ?? '')
       if (!chatId) return { error: 'чат ещё не известен: сначала кто-то должен написать боту' }
       let rows
       try {
@@ -2128,7 +2397,7 @@ export function apply(ctx, rawConfig) {
       properties: { message_id: { type: 'string', description: 'mid сообщения' } },
       required: ['message_id'],
     },
-    async execute(args) {
+    async execute(args, exec) {
       const params = { message_id: String(args?.message_id) }
       try {
         const result = await call('delete_message', params)
@@ -2140,7 +2409,7 @@ export function apply(ctx, rawConfig) {
         }
         const id = String(payload.approval)
         pendingApprovals.set(id, { op: 'delete_message', params })
-        const chatId = String(state.chatId ?? '')
+        const chatId = String(chatOfExec(exec) ?? '')
         if (!chatId) return { ok: false, text: 'удаление ждёт подтверждения, но чат ещё не известен' }
         await send(chatId, `Удалить сообщение ${params.message_id}? Это необратимо.`, {
           attachments: JSON.stringify([{ type: 'inline_keyboard', payload: { buttons: [[
